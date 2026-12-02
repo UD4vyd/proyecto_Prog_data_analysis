@@ -31,13 +31,13 @@ observations plus the alerts active now.
 ## Repository structure
 
 ```
-airflow/dags/     bronze_ingestion, silver_processing, gold_processing
+airflow/dags/     bronze_ingestion, silver_processing, gold_current, gold_processing
 src/              pipeline code: sources, Bronze storage, Silver normalizers, Gold PySpark summaries
 dashboard/        the two Plotly Dash apps (Workshop 4), see dashboard/README.md
 config/           stations.csv, sources.yaml, pipeline.yaml, governance_thresholds.yaml
 datalake_bronze/  raw JSON per run (samples committed)
 datalake_silver/  clean Parquet per topic (samples committed)
-datalake_gold/    governance_*.parquet and storytelling_*.parquet (sample committed)
+datalake_gold/    governance_*.parquet and storytelling_*.parquet (samples committed), current_*.parquet
 data/raw/         Workshop 1 landing zone, raw responses saved byte for byte with .headers.json
 docs/             ingestion contract, source status log, Workshop 1 report
 notebooks/        profiling (01), Silver exploration (02), data quality findings (03), Gold preview (04)
@@ -129,8 +129,28 @@ Status: the three layers run in Airflow.
 | Layer | DAG | Schedule | Output |
 |---|---|---|---|
 | Bronze | `bronze_ingestion` | `@hourly` | raw JSON in `datalake_bronze/` |
-| Silver | `silver_processing` | `@continuous` + FileSensor | clean Parquet per topic in `datalake_silver/` |
-| Gold | `gold_processing` | `15 6 * * *` (00:15 in Texas) | `governance_*.parquet` and `storytelling_*.parquet` in `datalake_gold/` |
+| Silver | `silver_processing` | on each Bronze file (`@continuous` + FileSensor) | clean Parquet per topic in `datalake_silver/`; updates the Assets `silver_weather_alerts` and `silver_station_observations` |
+| Gold current | `gold_current` | on the Silver Assets (alerts or observations updated) | `current_*.parquet`: current situation, alerts per day, severity and event type |
+| Gold history | `gold_processing` | daily, `15 6 * * *` (00:15 in Texas) | `governance_*.parquet` and `storytelling_*.parquet` |
+
+Gold is split by how often the data change. The current situation (latest observation and active NWS alerts per
+station) and the alert sections are recomputed by `gold_current` (`src/gold/current.py`) after every Silver run
+that writes alerts or observations, so the dashboard is at most one Bronze cycle old. It is scheduled with Airflow
+3 Assets (`src/orchestration.py`), not cron. The history (indicator classes, keywords, sources, storms) needs
+every Silver file since 1991 and stays daily. An alert counts as active when it is real (status Actual), has not
+expired (`ends_utc`, or `expires_utc` without an end) and no Update or Cancel message references it, so only the
+newest message of each CAP chain counts.
+
+Each Spark driver takes about 3 GB, so the Spark tasks of `gold_processing` and `gold_current` share the pool
+`spark` with one slot and both DAGs have `max_active_runs=1`: two drivers never run at once. The pool is created
+by `airflow-init` in `docker-compose.yml`, and it must exist before a Gold DAG is unpaused (a task in a missing
+pool is never scheduled). After pulling this change:
+
+```bash
+docker compose up -d                                              # airflow-init runs again and creates the pool
+docker compose exec airflow-scheduler airflow pools list          # spark | 1
+# only then turn on gold_processing and gold_current in the UI
+```
 
 The Gold DAG runs PySpark in local mode (`local[*]`, 2 GB driver) inside the Airflow containers. It reads all
 the Silver files of each topic as one DataFrame (`spark.read.parquet("datalake_silver/<topic>_*.parquet")`),
@@ -151,10 +171,11 @@ docker compose build
 docker compose up -d
 ```
 
-In the UI turn on `gold_processing`, or trigger it by hand:
+In the UI turn on `gold_processing` and `gold_current` (after the pool check above), or trigger them by hand:
 
 ```bash
 docker compose exec airflow-scheduler airflow dags trigger gold_processing
+docker compose exec airflow-scheduler airflow dags trigger gold_current
 ```
 
 The indicator needs the 1991-2020 baseline of GHCN-Daily, loaded once with the historical mode:
@@ -183,9 +204,9 @@ Status: the three DAGs feed two independent Plotly Dash apps that read only the 
 
 | Service | URL | Reads |
 |---|---|---|
-| Airflow UI | http://localhost:8080 | DAGs `bronze_ingestion`, `silver_processing`, `gold_processing` |
+| Airflow UI | http://localhost:8080 | DAGs `bronze_ingestion`, `silver_processing`, `gold_current`, `gold_processing` |
 | Governance dashboard | http://localhost:8050 | newest `datalake_gold/governance_*.parquet` |
-| Storytelling dashboard | http://localhost:8051 | newest `datalake_gold/storytelling_*.parquet` |
+| Storytelling dashboard | http://localhost:8051 | newest `datalake_gold/storytelling_*.parquet` (history) and `current_*.parquet` (now) |
 
 ### From a fresh clone
 
@@ -205,7 +226,8 @@ The repository includes sample Bronze, Silver and Gold files, so both dashboards
 
 ### Run the pipeline end to end
 
-1. Open http://localhost:8080 (user and password from `.env`) and turn on the three DAGs.
+1. Check that the `spark` pool exists (`docker compose exec airflow-scheduler airflow pools list`), then open
+   http://localhost:8080 (user and password from `.env`) and turn on the four DAGs.
 2. One time only, load the history the indicator needs (1991-2020 baseline and five years of storm reports):
 
    ```bash
@@ -218,14 +240,16 @@ The repository includes sample Bronze, Silver and Gold files, so both dashboards
    ```bash
    docker compose exec airflow-scheduler airflow dags trigger bronze_ingestion
    # silver_processing starts by itself: its FileSensor sees the new Bronze files
+   # gold_current starts by itself: Silver updates its Assets
    docker compose exec airflow-scheduler airflow dags trigger gold_processing
    ```
 
-4. Press **Refresh data** in both dashboards (they also reload every 5 minutes). The header shows the time
-   of the Gold run that produced the data.
+4. Press **Refresh data** in both dashboards (they also reload every 5 minutes). The governance header shows
+   the time of the Gold run; the storytelling header shows both times, for example
+   "History updated 2026-12-02 06:15 UTC · Now updated 2026-12-02 20:05 UTC".
 
-On a schedule, Bronze runs every hour, Silver right after each Bronze file and Gold every day at 06:15 UTC
-(00:15 in Texas).
+On a schedule, Bronze runs every hour, Silver right after each Bronze file, Gold current after each Silver run
+that writes alerts or observations, and Gold history every day at 06:15 UTC (00:15 in Texas).
 
 ### Start each dashboard on its own
 
@@ -258,6 +282,16 @@ Notes for Windows (checked on a fresh Windows 11 laptop):
   code runs inside the Airflow containers.
 
 Tests: `poetry run pytest` (the dashboard figure test runs when the `dashboard` group is installed).
+
+DAG tests: `tests/test_dags.py` parses `airflow/dags/` with Airflow's `DagBag` (no import errors, `gold_current`
+scheduled on the Silver Assets, Spark tasks in the `spark` pool). Airflow is only installed in the Docker image,
+so `poetry run pytest` skips it; run it in a throwaway container of the image (read-only mount):
+
+```bash
+docker run --rm -v "$PWD":/opt/airflow/project:ro -w /opt/airflow/project -e PYTHONPATH=/opt/airflow/project \
+  --entrypoint bash extreme-weather-airflow:3.4.0 \
+  -c "pip install -q pytest && python -m pytest -p no:cacheprovider tests/test_dags.py"
+```
 
 Deliverables: [report](workshop_4/Workshop4_Report.pdf), apps in `dashboard/`, thresholds in
 `config/governance_thresholds.yaml`, Gold fix in `src/gold/storytelling.py`, screenshots in `workshop_4/evidence/`,

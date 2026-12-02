@@ -5,6 +5,11 @@ are cleaned and saved as Parquet in datalake_silver/, named topic_YYYYMMDD_HHMMS
 Bronze files are moved to datalake_bronze/processed/, so the sensor only reacts to new files.
 
     wait_for_bronze_file -> list_pending -> process (one task per source) -> check -> archive_bronze
+
+Assets (src/orchestration.py): process_nws_alerts and process_nws_observations declare the Silver Asset of their
+topic as an outlet, so each successful run records an Asset event and the gold_current DAG runs. A skipped
+task (no pending Bronze file of that source) records nothing. A run whose records were all already in Silver
+still records one: alerts expire as time passes, so the current situation has to be computed again anyway.
 """
 import logging
 import os
@@ -14,7 +19,7 @@ from airflow.exceptions import AirflowSkipException
 from airflow.providers.standard.sensors.filesystem import FileSensor
 from airflow.sdk import dag, task
 
-from src import pipeline
+from src import orchestration, pipeline
 from src.storage import silver
 
 log = logging.getLogger(__name__)
@@ -81,7 +86,8 @@ def silver_processing():
     wait_for_bronze_file >> pending
     checks = []
     for source in pipeline.SOURCES:
-        summary = process.override(task_id=f"process_{source}")(source, pending)
+        summary = process.override(task_id=f"process_{source}",
+                                   outlets=orchestration.SILVER_OUTLETS.get(source, []))(source, pending)
         checks.append(check.override(task_id=f"check_{source}")(summary))
     checks >> archive_bronze(pending)
 
