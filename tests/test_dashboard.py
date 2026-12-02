@@ -224,7 +224,7 @@ def test_every_figure_builds_from_gold(apps):
         story_app.storms_match_figure(story, sname), story_app.storm_volume_figure(story, sname),
         story_app.sources_figure(story, sname),
     ]
-    station = next(iter(sp.stations(story)))
+    station = data.section(story, "station_day_class")["dim_1"].min()  # a station with classified history
     figures.append(story_app.band_figure(story, sname, station, "PRCP"))
     for fig in figures:
         fig.to_dict()  # Plotly validates every property here
