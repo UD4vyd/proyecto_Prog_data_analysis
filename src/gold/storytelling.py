@@ -11,9 +11,6 @@ bulletins with no opinion, so the role of sentiment is taken by two ordinal scor
 Sections and the user story (Workshop 1, section 11) each one serves:
     station_day_class        US3  value of each recent day, its class and the baseline percentiles
     class_distribution       US3  days per class, station, element and month
-    current_situation        US2, US4  latest observation per station and the active alerts on its zone
-    alert_severity_daily     US1  alerts per local day and severity, and the mean severity score
-    alert_event_breakdown    US1  alerts and mean severity per event type
     top_keywords             US1  most frequent words and bigrams of alert texts and storm narratives
     keyword_severity         US1  mean severity of the alerts that contain each top keyword
     source_comparison        US5  records and covered period per source (API vs web scraping)
@@ -21,6 +18,9 @@ Sections and the user story (Workshop 1, section 11) each one serves:
     storm_impact_by_type     US7  events, casualties and damage per Storm Events type
     storm_monthly_volume     US7  storm reports per month and type
     extreme_vs_storms        US7  share of station-days with a storm report in the same county, per class
+
+The sections that change every hour (current_situation, alert_severity_daily, alert_event_breakdown) are computed
+by src/gold/current.py in the gold_current DAG, so the history file stays daily and no section is in both files.
 """
 from datetime import date
 
@@ -29,29 +29,14 @@ from pyspark.sql import Window
 from pyspark.sql import functions as F
 
 from src import settings
-from src.gold.spark import read_topic, rows, union_all
+from src.gold.current import issued, severity_score
+from src.gold.spark import REPORT_TZ, read_topic, rows, union_all
 from src.normalization import text
 
 BASELINE = (1991, 2020)          # WMO climate normal period used by the indicator
 CLASSIFY_FROM = date(2021, 1, 1)  # days after the baseline that get a class (the five years of Storm Events)
 WINDOW_DAYS = 7                   # +/- days around each day of year (15 days x 30 years, about 450 values)
-# State-wide aggregates that belong to no station (alert days, storm months and years) use Texas Central time,
-# where most of the state and 45 of the 46 stations are. Values of one station use its own time zone (column
-# timezone of config/stations.csv): El Paso (KELP) is in Mountain time.
-REPORT_TZ = "America/Chicago"
-SEVERITY_SCORE = {"Minor": 1, "Moderate": 2, "Severe": 3, "Extreme": 4}
 TOP_WORDS, TOP_BIGRAMS = 25, 15
-
-
-def _severity_score():
-    mapping = F.create_map(*[x for k, v in SEVERITY_SCORE.items() for x in (F.lit(k), F.lit(v))])
-    return mapping[F.col("severity")].cast("double")
-
-
-def _issued(alerts):
-    """Real alerts only. Cancel messages are not new alerts, and NWS also sends Test messages (a TEST Tsunami
-    Warning reached our Texas feed on 2026-11-17), which must not count as weather."""
-    return alerts.filter((F.col("message_type") != "Cancel") & (F.col("status") == "Actual"))
 
 
 def _day_index(column):
@@ -125,58 +110,6 @@ def class_distribution(classified):
                  dim_2="element", metric=F.lit("days_pct"), value="pct", label="class")]
 
 
-def current_situation(spark, observations, alerts, now):
-    """Latest observation of each station and the alerts active now on its forecast zone or county (US2, US4)."""
-    latest = observations.withColumn("_rank", F.row_number().over(
-        Window.partitionBy("icao").orderBy(F.col("timestamp_utc").desc()))).filter("_rank = 1")
-    stations = spark.createDataFrame([(s["icao"], s["forecast_zone"], s["county_zone"], s["name"], s["timezone"])
-                                      for s in settings.load_stations()],
-                                     "icao string, forecast_zone string, county_zone string, name string, "
-                                     "timezone string")
-    active = alerts.filter((F.coalesce("ends_utc", "expires_utc") > F.lit(now).cast("timestamp")) &
-                           (F.col("message_type") != "Cancel") & (F.col("status") == "Actual")) \
-        .select("event", "severity", F.explode("ugc_codes").alias("ugc"))
-    on_station = stations.join(active, (active.ugc == stations.forecast_zone) | (active.ugc == stations.county_zone),
-                               "left") \
-        .groupBy("icao").agg(F.concat_ws("; ", F.array_sort(F.collect_set("event"))).alias("events"),
-                             F.max(_severity_score()).alias("max_severity"))
-    joined = latest.join(stations, "icao").join(on_station, "icao", "left") \
-        .withColumn("local_day", F.to_date(F.from_utc_timestamp("timestamp_utc", F.col("timezone"))))
-    parts = []
-    for metric in ["temperature_c", "dewpoint_c", "relative_humidity_pct", "wind_speed_ms", "pressure_hpa",
-                   "latitude", "longitude", "max_severity"]:
-        parts.append(rows(joined, "current_situation", "station_observations", period="local_day", dim_1="icao",
-                          dim_2="name", metric=F.lit(metric), value=metric,
-                          label=F.date_format("timestamp_utc", "yyyy-MM-dd'T'HH:mm'Z'")))
-    parts.append(rows(joined, "current_situation", "weather_alerts", period="local_day", dim_1="icao", dim_2="name",
-                      metric=F.lit("active_alerts"), value=F.size(F.split(F.col("events"), "; ")).cast("double")
-                      * (F.col("events") != "").cast("double"), label="events"))
-    return parts
-
-
-def alert_rows(alerts):
-    """Alert volume and severity per local day and per event type."""
-    issued = _issued(alerts) \
-        .withColumn("day", F.to_date(F.from_utc_timestamp("sent_utc", REPORT_TZ))) \
-        .withColumn("score", _severity_score())
-    per_severity = issued.groupBy("day", "severity").count()
-    per_day = issued.groupBy("day").agg(F.count("*").alias("alerts"), F.mean("score").alias("mean_score"))
-    per_event = issued.groupBy("event", "severity").count()
-    event_score = issued.groupBy("event").agg(F.count("*").alias("alerts"), F.mean("score").alias("mean_score"))
-    return [
-        rows(per_severity, "alert_severity_daily", "weather_alerts", period="day", dim_1="severity",
-             metric=F.lit("alerts"), value="count"),
-        rows(per_day, "alert_severity_daily", "weather_alerts", period="day", dim_1=F.lit("ALL"),
-             metric=F.lit("alerts"), value="alerts"),
-        rows(per_day, "alert_severity_daily", "weather_alerts", period="day", dim_1=F.lit("ALL"),
-             metric=F.lit("mean_severity_score"), value="mean_score"),
-        rows(per_event, "alert_event_breakdown", "weather_alerts", dim_1="event", dim_2="severity",
-             metric=F.lit("alerts"), value="count"),
-        rows(event_score, "alert_event_breakdown", "weather_alerts", dim_1="event", dim_2=F.lit("ALL"),
-             metric=F.lit("mean_severity_score"), value="mean_score"),
-    ]
-
-
 def _tokens(df, column):
     """Tokens of a cleaned text with the same stop words and noise words as Silver (src/normalization/text)."""
     drop = F.array(*[F.lit(w) for w in sorted(text.STOP_WORDS | text.NOISE_WORDS)])
@@ -197,10 +130,10 @@ def keyword_rows(alerts, storms):
     """
     parts = []
     alert_words = None
-    issued = _tokens(_issued(alerts), "description_clean") \
-        .withColumn("score", _severity_score())
+    issued_alerts = _tokens(issued(alerts), "description_clean") \
+        .withColumn("score", severity_score())
     narratives = _tokens(storms, "narrative_clean")
-    for topic, frame in [("weather_alerts", issued), ("storm_events", narratives)]:
+    for topic, frame in [("weather_alerts", issued_alerts), ("storm_events", narratives)]:
         words = frame.select(F.explode("tokens").alias("term")).groupBy("term").count() \
             .orderBy(F.desc("count"), "term").limit(TOP_WORDS)
         if topic == "weather_alerts":
@@ -213,7 +146,7 @@ def keyword_rows(alerts, storms):
                   rows(bigrams, "top_keywords", topic, dim_1="term", dim_2=F.lit("bigram"), metric=F.lit("count"),
                        value="count")]
     # Each alert counts once per keyword, however many times the word appears in it.
-    per_alert = issued.select("score", F.explode(F.array_distinct("tokens")).alias("term"))
+    per_alert = issued_alerts.select("score", F.explode(F.array_distinct("tokens")).alias("term"))
     association = per_alert.join(alert_words.select("term"), "term").groupBy("term") \
         .agg(F.mean("score").alias("mean_score"), F.count("*").alias("alerts"))
     parts += [rows(association, "keyword_severity", "weather_alerts", dim_1="term",
@@ -253,7 +186,7 @@ def source_severity(classified, alerts, storms):
     daily = classified.filter(F.col("class") != "NO_BASELINE").withColumn(
         "level", F.when(F.col("class").startswith("EXTREME"), "HIGH")
         .when(F.col("class").startswith("UNUSUAL"), "MEDIUM").otherwise("LOW"))
-    issued = _issued(alerts).withColumn(
+    alert_levels = issued(alerts).withColumn(
         "level", F.when(F.col("severity").isin("Severe", "Extreme"), "HIGH")
         .when(F.col("severity") == "Moderate", "MEDIUM")
         .when(F.col("severity") == "Minor", "LOW")).filter(F.col("level").isNotNull())
@@ -263,7 +196,7 @@ def source_severity(classified, alerts, storms):
         "level", F.when(victims > 0, "HIGH").when(damage > 0, "MEDIUM").otherwise("LOW"))
     parts = []
     for topic, name, method, frame in [("daily_summaries", "F2 GHCN-Daily", "API", daily),
-                                       ("weather_alerts", "F3 NWS alerts", "API", issued),
+                                       ("weather_alerts", "F3 NWS alerts", "API", alert_levels),
                                        ("storm_events", "F1 Storm Events", "web scraping", reports)]:
         counts = frame.groupBy("level").count()
         counts = counts.withColumn("pct", F.round(100 * F.col("count") / F.sum("count").over(Window.partitionBy()),
@@ -330,7 +263,9 @@ def extreme_vs_storms(spark, classified, storms):
 
 
 def build(spark, now):
-    """Compute every storytelling aggregation and return one DataFrame in the Gold layout."""
+    """Compute every storytelling aggregation and return one DataFrame in the Gold layout.
+
+    `now` is not used by the history sections; it is kept so both Gold builders share one signature."""
     frames = {topic: read_topic(spark, topic).cache()
               for topic in ["daily_summaries", "station_observations", "weather_alerts", "storm_events"]}
     classified = classify(daily_long(frames["daily_summaries"]),
@@ -338,8 +273,6 @@ def build(spark, now):
     parts = []
     parts += station_day_rows(classified)
     parts += class_distribution(classified)
-    parts += current_situation(spark, frames["station_observations"], frames["weather_alerts"], now)
-    parts += alert_rows(frames["weather_alerts"])
     parts += keyword_rows(frames["weather_alerts"], frames["storm_events"])
     parts += source_rows(spark, frames)
     parts += source_severity(classified, frames["weather_alerts"], frames["storm_events"])

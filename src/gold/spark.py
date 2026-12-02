@@ -30,6 +30,10 @@ from src.storage.silver import NORMALIZERS
 log = logging.getLogger(__name__)
 
 TOPICS = {module.TOPIC: module for module in NORMALIZERS.values()}
+# Spark computes in UTC (session time zone below). State-wide aggregates that belong to no station (alert days,
+# storm months and years) use Texas Central time, where most of the state and 45 of the 46 stations are. Values
+# of one station use its own time zone (column timezone of config/stations.csv): El Paso (KELP) is in Mountain time.
+REPORT_TZ = "America/Chicago"
 GOLD_SCHEMA = T.StructType([
     T.StructField("section", T.StringType(), False),
     T.StructField("topic", T.StringType(), True),

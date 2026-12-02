@@ -1,6 +1,8 @@
 """Storytelling dashboard (Workshop 4) for the functional user: an emergency-management analyst in Texas.
 
-Reads only the newest datalake_gold/storytelling_*.parquet with pandas and runs at http://localhost:8051.
+Reads only the newest datalake_gold/storytelling_*.parquet (history, daily gold_processing) and the newest
+current_*.parquet (now, gold_current on each Silver update) with pandas, and runs at http://localhost:8051.
+The two files have different sections; dashboard/common/data.py combines them.
 
     poetry run python dashboard/storytelling_app.py        # local
     docker compose up -d dashboard-storytelling            # Docker
@@ -27,12 +29,11 @@ from dash import Dash, Input, Output, State, ctx, dcc, html, no_update
 
 from dashboard.common import components as ui
 from dashboard.common import storytelling_prep as prep
-from dashboard.common.data import GoldFileMissing, computed_at, load
+from dashboard.common.data import GoldFileMissing, load_story
 from dashboard.common.palette import (CLASS_COLORS, CLASS_ORDER, CLASS_TEXT, METHOD_COLORS, NEUTRAL,
                                       SEVERITY_COLORS, SEVERITY_ORDER, TEXT, TEXT_MUTED)
 from dashboard.common.theme import day_axis, empty_figure, finish
 
-KIND = "storytelling"
 ELEMENT_SHORT = {"TMAX": "Max temperature", "TMIN": "Min temperature", "PRCP": "Rain"}
 HIGH_LINE, HIGH_TREND = "#c98f00", "#7a4f00"  # darker steps of the UNUSUAL hue, readable as lines on white
 BAND_OUTER, BAND_INNER, OBSERVED = "#ededed", "#d4d4d4", "#4d4d4d"
@@ -506,33 +507,50 @@ app.layout = layout
 
 # ---------------------------------------------------------------- callbacks
 
+def updated_stamp(files):
+    """Header text with the time of each Gold file: the history changes daily, the current situation hourly."""
+    parts = []
+    for kind, word in [("storytelling", "History"), ("current", "Now")]:
+        if files.get(kind):
+            parts.append(f"{word} updated {files[kind][1]:%Y-%m-%d %H:%M} UTC")
+        else:
+            parts.append(f"{word}: no {kind}_* file yet")
+    names = [f[0] for f in files.values() if f]
+    return [html.Div(" · ".join(parts), className="fw-semibold"),
+            html.Div("Files " + " · ".join(names), className="small")]
+
+
 @app.callback(Output("gold-file", "data"), Output("updated", "children"), Output("load-error", "children"),
               Input("refresh", "n_clicks"), Input("interval", "n_intervals"), State("gold-file", "data"))
 def refresh(_clicks, _ticks, current):
-    """Find the newest Gold file. The automatic refresh only redraws the charts when the file changed."""
+    """Find the newest Gold files. The automatic refresh only redraws the charts when a file changed."""
     try:
-        story, name = load(KIND)
+        _, files = load_story()
     except (GoldFileMissing, ValueError) as error:
         return None, "No Gold data yet", ui.error_panel(str(error))
-    run = computed_at(story)
-    stamp = [html.Div(f"Data last updated: {run:%Y-%m-%d %H:%M} UTC", className="fw-semibold"),
-             html.Div(f"File {name}", className="small")]
-    if ctx.triggered_id == "interval" and current and current.get("file") == name:
+    names = {kind: f[0] if f else None for kind, f in files.items()}
+    stamp = updated_stamp(files)
+    if ctx.triggered_id == "interval" and current and current.get("files") == names:
         return no_update, stamp, None
-    return {"file": name, "run": run.isoformat()}, stamp, None
+    return {"files": names}, stamp, None
 
 
 def _story(data):
+    """(frame, history file name, now file name). The sections of the current situation and the alerts come from
+    the current file; without one (before the first gold_current run) an older history file may still hold them."""
     if not data:
-        return None, None
-    return load(KIND)
+        return None, None, None
+    story, files = load_story()
+    history = files["storytelling"][0] if files["storytelling"] else None
+    now = files["current"][0] if files["current"] else history
+    return story, history, now
 
 
 @app.callback(Output("narrative", "children"), Output("station-cards", "children"), Output("map-chart", "figure"),
               Output("story-station", "options"), Output("band-station", "options"), Output("band-station", "value"),
               Output("storms-station", "options"), Input("gold-file", "data"), State("band-station", "value"))
 def update_overview(data, band_station):
-    story, name = _story(data)
+    story, _, now_name = _story(data)
     if story is None:
         return None, [], empty_figure("No Gold data"), [], [], None, []
     stations = prep.stations(story)
@@ -540,14 +558,14 @@ def update_overview(data, band_station):
     if band_station not in stations:
         band_station = "KDFW" if "KDFW" in stations else next(iter(stations), None)
     with_all = [{"label": "All stations", "value": "all"}] + options
-    return (narrative_card(story), station_cards(story), map_figure(story, name), with_all, options, band_station,
+    return (narrative_card(story), station_cards(story), map_figure(story, now_name), with_all, options, band_station,
             with_all)
 
 
 @app.callback(Output("donut-chart", "figure"), Output("trend-chart", "figure"), Input("gold-file", "data"),
               Input("story-station", "value"), Input("story-element", "value"))
 def update_unusual(data, station, element):
-    story, name = _story(data)
+    story, name, _ = _story(data)
     if story is None:
         return empty_figure("No Gold data"), empty_figure("No Gold data")
     return donut_figure(story, name, station, element), high_share_figure(story, name, station, element)
@@ -556,7 +574,7 @@ def update_unusual(data, station, element):
 @app.callback(Output("band-chart", "figure"), Input("gold-file", "data"), Input("band-station", "value"),
               Input("band-element", "value"))
 def update_band(data, station, element):
-    story, name = _story(data)
+    story, name, _ = _story(data)
     if story is None or not station:
         return empty_figure("No Gold data", height=420)
     return band_figure(story, name, station, element)
@@ -564,7 +582,7 @@ def update_band(data, station, element):
 
 @app.callback(Output("alert-volume-chart", "figure"), Output("severity-chart", "figure"), Input("gold-file", "data"))
 def update_alerts(data):
-    story, name = _story(data)
+    story, _, name = _story(data)
     if story is None:
         return empty_figure("No Gold data"), empty_figure("No Gold data")
     return alert_volume_figure(story, name), severity_trend_figure(story, name)
@@ -572,20 +590,20 @@ def update_alerts(data):
 
 @app.callback(Output("keyword-chart", "figure"), Input("gold-file", "data"), Input("keyword-set", "value"))
 def update_keywords(data, choice):
-    story, name = _story(data)
+    story, name, _ = _story(data)
     return empty_figure("No Gold data") if story is None else keyword_figure(story, name, choice)
 
 
 @app.callback(Output("storms-chart", "figure"), Input("gold-file", "data"), Input("storms-station", "value"))
 def update_storm_match(data, station):
-    story, name = _story(data)
+    story, name, _ = _story(data)
     return empty_figure("No Gold data") if story is None else storms_match_figure(story, name, station)
 
 
 @app.callback(Output("storm-volume-chart", "figure"), Output("sources-chart", "figure"),
               Output("source-severity-chart", "figure"), Input("gold-file", "data"))
 def update_storms(data):
-    story, name = _story(data)
+    story, name, _ = _story(data)
     if story is None:
         return [empty_figure("No Gold data")] * 3
     return storm_volume_figure(story, name), sources_figure(story, name), source_severity_figure(story, name)

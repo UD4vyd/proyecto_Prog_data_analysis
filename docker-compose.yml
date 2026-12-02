@@ -73,7 +73,10 @@ services:
         /entrypoint airflow config list >/dev/null
         chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/{logs,dags,plugins,config}
         chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/datalake_bronze /opt/airflow/datalake_silver /opt/airflow/datalake_gold
-        exec /entrypoint airflow version
+        # The entrypoint migrates the database and creates the user, then runs the command. The command creates
+        # (or resets to 1 slot) the pool of the Spark tasks of gold_processing and gold_current: each Spark driver
+        # takes about 3 GB, so only one runs at a time. It must exist before a Gold DAG is unpaused.
+        exec /entrypoint airflow pools set spark 1 "One Spark driver at a time (about 3 GB each)"
     environment:
       <<: *airflow-common-env
       _AIRFLOW_DB_MIGRATE: 'true'

@@ -3,7 +3,7 @@ Silver read test, which writes to a temporary folder)."""
 import copy
 import json
 import shutil
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pyarrow as pa
@@ -15,12 +15,15 @@ if not shutil.which("java"):
     pytest.skip("Spark needs a Java runtime", allow_module_level=True)
 
 from src import settings  # noqa: E402
+from src.gold import current  # noqa: E402
 from src.gold import spark as gold_spark  # noqa: E402
 from src.gold import storytelling  # noqa: E402
 from src.normalization import alerts  # noqa: E402
 from src.storage import silver  # noqa: E402
 
 FIXTURES = Path(__file__).parent / "fixtures"
+ALERT_SCHEMA = ("alert_id string, message_type string, status string, ends_utc timestamp, expires_utc timestamp, "
+                "event string, severity string, ugc_codes array<string>, referenced_ids array<string>")
 
 
 @pytest.fixture(scope="module")
@@ -71,7 +74,7 @@ def test_leap_day_shares_index_with_28_february(spark):
 def test_test_messages_are_not_alerts(spark):
     alerts = spark.createDataFrame([("Actual", "Alert"), ("Actual", "Cancel"), ("Test", "Alert")],
                                    "status string, message_type string")
-    assert storytelling._issued(alerts).count() == 1
+    assert current.issued(alerts).count() == 1
 
 
 def test_keyword_severity_covers_the_top_alert_words(spark):
@@ -124,12 +127,41 @@ def test_local_day_uses_the_station_time_zone(spark, monkeypatch):
         [(icao, moment, 10.0, 0.0, 50.0, 2.0, 1015.0, 31.8, -100.0) for icao in ["KELP", "KDFW"]],
         "icao string, timestamp_utc timestamp, temperature_c double, dewpoint_c double, "
         "relative_humidity_pct double, wind_speed_ms double, pressure_hpa double, latitude double, longitude double")
-    alerts = spark.createDataFrame([], "ends_utc timestamp, expires_utc timestamp, message_type string, "
-                                       "status string, event string, severity string, ugc_codes array<string>")
-    result = storytelling.union_all(storytelling.current_situation(
+    alerts = spark.createDataFrame([], ALERT_SCHEMA)
+    result = gold_spark.union_all(current.current_situation(
         spark, observations, alerts, datetime(2026, 12, 2, 7, 0, tzinfo=timezone.utc)))
     days = {r.dim_1: r.period for r in result.filter("metric = 'temperature_c'").collect()}
     assert days == {"KELP": date(2026, 12, 1), "KDFW": date(2026, 12, 2)}
+
+
+def test_active_alerts_leave_out_cancelled_expired_test_and_replaced(spark, monkeypatch):
+    """Only real, unexpired messages that no Update or Cancel references are active: in CAP an Update replaces
+    the message it references and a Cancel ends it, so only the newest message of each chain counts."""
+    monkeypatch.setattr(settings, "load_settings", lambda: {"stations": ["KDFW"]})
+    zone = settings.load_stations()[0]["forecast_zone"]
+    now = datetime(2026, 12, 2, 20, 0, tzinfo=timezone.utc)
+    past, future = now - timedelta(hours=1), now + timedelta(hours=3)
+    alerts = spark.createDataFrame([
+        # alert_id, message_type, status, ends_utc, expires_utc, event, severity, ugc_codes, referenced_ids
+        ("cancelled", "Alert", "Actual", None, future, "Tornado Warning", "Extreme", [zone], []),
+        ("cancel", "Cancel", "Actual", None, future, "Tornado Warning", "Extreme", [zone], ["cancelled"]),
+        ("expired", "Alert", "Actual", past, future, "Wind Advisory", "Minor", [zone], []),  # ends before expires
+        ("test", "Alert", "Test", None, future, "Tsunami Warning", "Extreme", [zone], []),
+        ("real", "Alert", "Actual", None, future, "Dense Fog Advisory", "Minor", [zone], []),
+        ("first", "Alert", "Actual", future, future, "Flood Warning", "Severe", [zone], []),
+        ("update", "Update", "Actual", future, future, "Flood Warning", "Moderate", [zone], ["first"]),
+    ], ALERT_SCHEMA)
+    assert {r.alert_id for r in current.active(alerts, now).collect()} == {"real", "update"}
+
+    observations = spark.createDataFrame(
+        [("KDFW", now - timedelta(minutes=10), 10.0, 0.0, 50.0, 2.0, 1015.0, 32.9, -97.0)],
+        "icao string, timestamp_utc timestamp, temperature_c double, dewpoint_c double, "
+        "relative_humidity_pct double, wind_speed_ms double, pressure_hpa double, latitude double, longitude double")
+    result = gold_spark.union_all(current.current_situation(spark, observations, alerts, now))
+    station = {r.metric: r for r in result.filter("dim_1 = 'KDFW'").collect()}
+    assert station["active_alerts"].value == 2.0
+    assert station["active_alerts"].label == "Dense Fog Advisory; Flood Warning"
+    assert station["max_severity"].value == 2.0  # the Update's Moderate, not the replaced Severe or Extreme
 
 
 def test_storm_report_day_uses_the_station_time_zone(spark, monkeypatch):

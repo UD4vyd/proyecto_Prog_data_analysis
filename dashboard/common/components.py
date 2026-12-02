@@ -32,7 +32,7 @@ def refresh_controls(button_id, interval_id, minutes=5):
     """Manual refresh button plus an automatic refresh every few minutes."""
     return html.Div([
         dbc.Button("Refresh data", id=button_id, color="secondary", outline=True, size="sm"),
-        html.Small(f" Reloads the newest Gold file. Automatic refresh every {minutes} min.",
+        html.Small(f" Reloads the newest Gold data. Automatic refresh every {minutes} min.",
                    className="ms-2", style={"color": TEXT_MUTED}),
         dcc.Interval(id=interval_id, interval=minutes * 60 * 1000, n_intervals=0),
     ], className="mb-3")

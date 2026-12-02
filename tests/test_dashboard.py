@@ -11,11 +11,11 @@ from dashboard.common import governance_prep as gp
 from dashboard.common import storytelling_prep as sp
 
 
-def gold(rows):
+def gold(rows, computed_at="2026-11-20 16:44:14"):
     """Long Gold frame from (section, topic, period, dim_1, dim_2, metric, value, label) tuples."""
     frame = pd.DataFrame(rows, columns=data.COLUMNS[:-1])
     frame["period"] = pd.to_datetime(frame["period"])
-    frame["computed_at"] = pd.Timestamp("2026-11-20 16:44:14", tz="UTC")
+    frame["computed_at"] = pd.Timestamp(computed_at, tz="UTC")
     return frame
 
 
@@ -35,6 +35,37 @@ def test_empty_gold_file_is_reported_not_crashed(tmp_path):
     gold([]).to_parquet(tmp_path / "governance_20261127_000000.parquet")
     with pytest.raises(ValueError, match="no rows"):
         data.load("governance", tmp_path)
+
+
+def test_story_combines_history_and_current_files(tmp_path):
+    """The current file supplies the hourly sections; the stale copy in an older history file is dropped."""
+    pytest.importorskip("pyarrow")
+    gold([("class_distribution", "daily_summaries", "2026-11-01", "KDFW", "TMAX", "days", 20.0, "NORMAL"),
+          ("current_situation", "weather_alerts", "2026-12-01", "KDFW", "Dallas", "active_alerts", 1.0,
+           "Wind Advisory")],
+         computed_at="2026-12-02 06:15:00").to_parquet(tmp_path / "storytelling_20261202_061500.parquet")
+    gold([("current_situation", "weather_alerts", "2026-12-02", "KDFW", "Dallas", "active_alerts", 0.0, ""),
+          ("alert_severity_daily", "weather_alerts", "2026-12-02", "ALL", None, "alerts", 12.0, None)],
+         computed_at="2026-12-02 20:05:00").to_parquet(tmp_path / "current_20261202_200500.parquet")
+    story, files = data.load_story(tmp_path)
+    assert sorted(story["section"].unique()) == ["alert_severity_daily", "class_distribution", "current_situation"]
+    now = data.section(story, "current_situation")
+    assert len(now) == 1 and now["value"].iloc[0] == 0.0  # the hourly file, not the 06:15 copy
+    assert files == {
+        "storytelling": ("storytelling_20261202_061500.parquet", pd.Timestamp("2026-12-02 06:15", tz="UTC")),
+        "current": ("current_20261202_200500.parquet", pd.Timestamp("2026-12-02 20:05", tz="UTC"))}
+
+
+def test_story_without_one_of_the_files(tmp_path):
+    pytest.importorskip("pyarrow")
+    with pytest.raises(data.GoldFileMissing, match="gold_current"):
+        data.load_story(tmp_path)
+    gold([("class_distribution", "daily_summaries", "2026-11-01", "KDFW", "TMAX", "days", 20.0, "NORMAL")]) \
+        .to_parquet(tmp_path / "storytelling_20261202_061500.parquet")
+    story, files = data.load_story(tmp_path)
+    assert files["current"] is None and files["storytelling"][0] == "storytelling_20261202_061500.parquet"
+    assert list(story["section"].unique()) == ["class_distribution"]
+
 
 def test_null_cell_rate_weights_topics_by_cells():
     frame = gold([
@@ -205,14 +236,17 @@ def apps():
     from dashboard import governance_app, storytelling_app
     try:
         governance, gname = data.load("governance")
-        story, sname = data.load("storytelling")
+        story, files = data.load_story()
     except data.GoldFileMissing:
         pytest.skip("no Gold files in datalake_gold/")
+    sname = files["storytelling"][0] if files["storytelling"] else files["current"][0]
     return governance_app, storytelling_app, governance, gname, story, sname
 
 
 def test_every_figure_builds_from_gold(apps):
     gov_app, story_app, governance, gname, story, sname = apps
+    if not {"current_situation", "alert_severity_daily", "station_day_class"} <= set(story["section"]):
+        pytest.skip("datalake_gold/ lacks a storytelling_* or current_* file (trigger gold_processing, gold_current)")
     figures = [
         gov_app.null_rate_figure(governance, gname), gov_app.null_rate_figure(governance, gname, "storm_events", True),
         gov_app.outlier_figure(governance, gname), gov_app.volume_figure(governance, gname, "linear"),
@@ -231,6 +265,17 @@ def test_every_figure_builds_from_gold(apps):
         assert fig.layout.title.text
     assert gov_app.kpi_table(governance, gp.load_thresholds()) is not None
     assert story_app.narrative_card(story) is not None
+
+
+def test_header_shows_history_and_now_times(apps):
+    story_app = apps[1]
+    files = {"storytelling": ("storytelling_20261202_061500.parquet", pd.Timestamp("2026-12-02 06:15:00", tz="UTC")),
+             "current": ("current_20261202_200512.parquet", pd.Timestamp("2026-12-02 20:05:12", tz="UTC"))}
+    times, names = story_app.updated_stamp(files)
+    assert times.children == "History updated 2026-12-02 06:15 UTC · Now updated 2026-12-02 20:05 UTC"
+    assert names.children == "Files storytelling_20261202_061500.parquet · current_20261202_200512.parquet"
+    times, _ = story_app.updated_stamp({**files, "current": None})
+    assert times.children == "History updated 2026-12-02 06:15 UTC · Now: no current_* file yet"
 
 
 def test_source_severity_figure(apps):
