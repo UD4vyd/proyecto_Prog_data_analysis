@@ -1,7 +1,13 @@
-"""Tests of the Gold transformations on small in-memory DataFrames (no files are read or written)."""
+"""Tests of the Gold transformations on small in-memory DataFrames (no files are read or written, except the
+Silver read test, which writes to a temporary folder)."""
+import copy
+import json
 import shutil
 from datetime import date, datetime, timezone
+from pathlib import Path
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 pyspark = pytest.importorskip("pyspark")
@@ -11,6 +17,10 @@ if not shutil.which("java"):
 from src import settings  # noqa: E402
 from src.gold import spark as gold_spark  # noqa: E402
 from src.gold import storytelling  # noqa: E402
+from src.normalization import alerts  # noqa: E402
+from src.storage import silver  # noqa: E402
+
+FIXTURES = Path(__file__).parent / "fixtures"
 
 
 @pytest.fixture(scope="module")
@@ -134,3 +144,29 @@ def test_storm_report_day_uses_the_station_time_zone(spark, monkeypatch):
     hits = {r.dim_2: r.value for r in result.filter("dim_1 = 'KELP' AND metric = 'days_with_storm_report_pct'")
             .collect()}
     assert hits == {"EXTREME": 100.0, "NORMAL": 0.0}
+
+
+def test_silver_writes_empty_lists_as_strings(spark, tmp_path, monkeypatch):
+    """A batch where every list is empty is still written as list<string>, so Spark reads it together with the
+    files where the lists have values (an all-empty batch was inferred as list<null>, stored as INT32)."""
+    monkeypatch.setattr(settings, "SILVER_DIR", tmp_path / "silver")
+    monkeypatch.setattr(settings, "QUARANTINE_DIR", tmp_path / "silver" / "quarantine")
+    features = json.loads((FIXTURES / "nws_alerts_active_20261116_231234.geojson").read_text(encoding="utf-8"))
+    features = features["features"]  # every alert has UGC codes, a reference and a description
+    empty = copy.deepcopy(features[0])
+    empty["properties"].update(id="urn:oid:test.empty.lists", geocode={}, references=[], description="")
+    written = []
+    for stamp, records in [("20261202_140000", features), ("20261202_150000", [empty])]:
+        path = tmp_path / f"nws_alerts_{stamp}.json"
+        path.write_text(json.dumps({"extracted_utc": "2026-12-02T14:00:00+00:00", "records": records}),
+                        encoding="utf-8")
+        written.append(silver.process_source("nws_alerts", [str(path)], stamp)["silver_file"])
+
+    lists = [column for column, dtype in alerts.SCHEMA.items() if dtype == "list"]
+    rows = {r.alert_id: r for r in gold_spark.read_topic_raw(spark, "weather_alerts").select("alert_id", *lists)
+            .collect()}
+    assert len(rows) == 7
+    assert all(rows["urn:oid:test.empty.lists"][c] == [] for c in lists)
+    assert all(rows[features[0]["properties"]["id"]][c] for c in lists)
+    schema = pq.read_schema(written[1])
+    assert {c: schema.field(c).type for c in lists} == {c: pa.list_(pa.string()) for c in lists}
