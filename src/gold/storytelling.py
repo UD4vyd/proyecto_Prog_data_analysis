@@ -35,7 +35,10 @@ from src.normalization import text
 BASELINE = (1991, 2020)          # WMO climate normal period used by the indicator
 CLASSIFY_FROM = date(2021, 1, 1)  # days after the baseline that get a class (the five years of Storm Events)
 WINDOW_DAYS = 7                   # +/- days around each day of year (15 days x 30 years, about 450 values)
-LOCAL_TZ = "America/Chicago"      # the three stations are in Central time
+# State-wide aggregates that belong to no station (alert days, storm months and years) use Texas Central time,
+# where most of the state and 45 of the 46 stations are. Values of one station use its own time zone (column
+# timezone of config/stations.csv): El Paso (KELP) is in Mountain time.
+REPORT_TZ = "America/Chicago"
 SEVERITY_SCORE = {"Minor": 1, "Moderate": 2, "Severe": 3, "Extreme": 4}
 TOP_WORDS, TOP_BIGRAMS = 25, 15
 
@@ -126,9 +129,10 @@ def current_situation(spark, observations, alerts, now):
     """Latest observation of each station and the alerts active now on its forecast zone or county (US2, US4)."""
     latest = observations.withColumn("_rank", F.row_number().over(
         Window.partitionBy("icao").orderBy(F.col("timestamp_utc").desc()))).filter("_rank = 1")
-    stations = spark.createDataFrame([(s["icao"], s["forecast_zone"], s["county_zone"], s["name"])
+    stations = spark.createDataFrame([(s["icao"], s["forecast_zone"], s["county_zone"], s["name"], s["timezone"])
                                       for s in settings.load_stations()],
-                                     "icao string, forecast_zone string, county_zone string, name string")
+                                     "icao string, forecast_zone string, county_zone string, name string, "
+                                     "timezone string")
     active = alerts.filter((F.coalesce("ends_utc", "expires_utc") > F.lit(now).cast("timestamp")) &
                            (F.col("message_type") != "Cancel") & (F.col("status") == "Actual")) \
         .select("event", "severity", F.explode("ugc_codes").alias("ugc"))
@@ -137,7 +141,7 @@ def current_situation(spark, observations, alerts, now):
         .groupBy("icao").agg(F.concat_ws("; ", F.array_sort(F.collect_set("event"))).alias("events"),
                              F.max(_severity_score()).alias("max_severity"))
     joined = latest.join(stations, "icao").join(on_station, "icao", "left") \
-        .withColumn("local_day", F.to_date(F.from_utc_timestamp("timestamp_utc", LOCAL_TZ)))
+        .withColumn("local_day", F.to_date(F.from_utc_timestamp("timestamp_utc", F.col("timezone"))))
     parts = []
     for metric in ["temperature_c", "dewpoint_c", "relative_humidity_pct", "wind_speed_ms", "pressure_hpa",
                    "latitude", "longitude", "max_severity"]:
@@ -153,7 +157,7 @@ def current_situation(spark, observations, alerts, now):
 def alert_rows(alerts):
     """Alert volume and severity per local day and per event type."""
     issued = _issued(alerts) \
-        .withColumn("day", F.to_date(F.from_utc_timestamp("sent_utc", LOCAL_TZ))) \
+        .withColumn("day", F.to_date(F.from_utc_timestamp("sent_utc", REPORT_TZ))) \
         .withColumn("score", _severity_score())
     per_severity = issued.groupBy("day", "severity").count()
     per_day = issued.groupBy("day").agg(F.count("*").alias("alerts"), F.mean("score").alias("mean_score"))
@@ -280,7 +284,7 @@ def storm_rows(storms):
     stacked = impact.select("event_type", F.explode(F.array(*[
         F.struct(F.lit(c).alias("metric"), F.col(c).cast("double").alias("value"))
         for c in ["events", "deaths", "injuries", "damage_usd"]])).alias("s")).select("event_type", "s.*")
-    monthly = storms.withColumn("month", F.trunc(F.from_utc_timestamp("begin_utc", LOCAL_TZ), "month")) \
+    monthly = storms.withColumn("month", F.trunc(F.from_utc_timestamp("begin_utc", REPORT_TZ), "month")) \
         .groupBy("month", "event_type").count()
     return [rows(stacked, "storm_impact_by_type", "storm_events", dim_1="event_type", metric="metric",
                  value="value"),
@@ -295,14 +299,16 @@ def extreme_vs_storms(spark, classified, storms):
     (user story 7). Storm reports use the county (cz_type C) or forecast zone (cz_type Z) FIPS number.
     """
     stations = spark.createDataFrame(
-        [(s["icao"], int(s["county_zone"][3:]), int(s["forecast_zone"][3:])) for s in settings.load_stations()],
-        "icao string, county int, zone int")
-    reports = storms.withColumn("day", F.to_date(F.from_utc_timestamp("begin_utc", LOCAL_TZ))) \
-        .select("day", "cz_type", "cz_fips")
+        [(s["icao"], int(s["county_zone"][3:]), int(s["forecast_zone"][3:]), s["timezone"])
+         for s in settings.load_stations()],
+        "icao string, county int, zone int, timezone string")
+    reports = storms.select("begin_utc", "cz_type", "cz_fips")
+    # The day of a report is read in the time zone of the station it is matched with, like the station-day.
     matches = stations.join(reports, ((reports.cz_type == "C") & (reports.cz_fips == stations.county)) |
                             ((reports.cz_type == "Z") & (reports.cz_fips == stations.zone))) \
+        .withColumn("day", F.to_date(F.from_utc_timestamp("begin_utc", F.col("timezone")))) \
         .groupBy("icao", "day").count().withColumnRenamed("count", "reports")
-    years = storms.select(F.year(F.from_utc_timestamp("begin_utc", LOCAL_TZ)).alias("y")).distinct()
+    years = storms.select(F.year(F.from_utc_timestamp("begin_utc", REPORT_TZ)).alias("y")).distinct()
     days = classified.withColumn("broad", F.regexp_replace("class", "_(HIGH|LOW)$", "")) \
         .join(years, F.year("date") == years.y) \
         .groupBy("icao", "date", "broad").agg(F.count("*").alias("elements"))

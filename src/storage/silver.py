@@ -35,6 +35,19 @@ def pending_files():
     return pending
 
 
+def arrow_schema(df, schema):
+    """Arrow schema of a Silver batch, with every "list" column of the normalizer SCHEMA typed list<string>.
+
+    All list columns hold text. Without an explicit type, a batch where every list is empty is inferred as
+    list<null>, which Parquet stores as INT32, and Spark cannot read it together with the files that have values.
+    """
+    arrow = pa.Schema.from_pandas(df, preserve_index=False)
+    for column, dtype in schema.items():
+        if dtype == "list":
+            arrow = arrow.set(arrow.get_field_index(column), pa.field(column, pa.list_(pa.string())))
+    return arrow
+
+
 def _key_text(df, columns):
     """One text per row made of the given columns, used to compare records between files."""
     return df[columns].astype(str).agg("|".join, axis=1)
@@ -103,7 +116,7 @@ def process_source(source, paths, run_stamp):
         log.info("%s: all %s records are already in Silver, no file written", source, before)
         return summary
 
-    table = pa.Table.from_pandas(df, preserve_index=False)
+    table = pa.Table.from_pandas(df, schema=arrow_schema(df, module.SCHEMA), preserve_index=False)
     metadata = dict(table.schema.metadata or {})
     metadata.update({b"topic": module.TOPIC.encode(), b"run_stamp": run_stamp.encode(),
                      b"bronze_files": json.dumps(summary["bronze_files"]).encode()})
