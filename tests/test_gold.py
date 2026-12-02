@@ -1,6 +1,6 @@
 """Tests of the Gold transformations on small in-memory DataFrames (no files are read or written)."""
 import shutil
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 
 import pytest
 
@@ -8,6 +8,7 @@ pyspark = pytest.importorskip("pyspark")
 if not shutil.which("java"):
     pytest.skip("Spark needs a Java runtime", allow_module_level=True)
 
+from src import settings  # noqa: E402
 from src.gold import spark as gold_spark  # noqa: E402
 from src.gold import storytelling  # noqa: E402
 
@@ -102,3 +103,34 @@ def test_source_severity_puts_every_source_on_one_scale(spark):
     }
     pct = {(r.topic, r.label): r.value for r in result.filter("metric = 'records_pct'").collect()}
     assert pct[("daily_summaries", "LOW")] == 50.0
+
+
+def test_local_day_uses_the_station_time_zone(spark, monkeypatch):
+    """KELP (El Paso) is in Mountain time: 06:30 UTC is still the day before there, but already the next day in
+    Central time."""
+    monkeypatch.setattr(settings, "load_settings", lambda: {"stations": ["KELP", "KDFW"]})
+    moment = datetime(2026, 12, 2, 6, 30, tzinfo=timezone.utc)  # 23:30 MST on Dec 1, 00:30 CST on Dec 2
+    observations = spark.createDataFrame(
+        [(icao, moment, 10.0, 0.0, 50.0, 2.0, 1015.0, 31.8, -100.0) for icao in ["KELP", "KDFW"]],
+        "icao string, timestamp_utc timestamp, temperature_c double, dewpoint_c double, "
+        "relative_humidity_pct double, wind_speed_ms double, pressure_hpa double, latitude double, longitude double")
+    alerts = spark.createDataFrame([], "ends_utc timestamp, expires_utc timestamp, message_type string, "
+                                       "status string, event string, severity string, ugc_codes array<string>")
+    result = storytelling.union_all(storytelling.current_situation(
+        spark, observations, alerts, datetime(2026, 12, 2, 7, 0, tzinfo=timezone.utc)))
+    days = {r.dim_1: r.period for r in result.filter("metric = 'temperature_c'").collect()}
+    assert days == {"KELP": date(2026, 12, 1), "KDFW": date(2026, 12, 2)}
+
+
+def test_storm_report_day_uses_the_station_time_zone(spark, monkeypatch):
+    """A report in El Paso county at 23:30 MST belongs to that KELP day, not to the next one."""
+    monkeypatch.setattr(settings, "load_settings", lambda: {"stations": ["KELP"]})
+    classified = spark.createDataFrame([("KELP", date(2025, 1, 14), "EXTREME_HIGH"),
+                                        ("KELP", date(2025, 1, 15), "NORMAL")],
+                                       "icao string, date date, class string")
+    storms = spark.createDataFrame([(datetime(2025, 1, 15, 6, 30, tzinfo=timezone.utc), "C", 141)],
+                                   "begin_utc timestamp, cz_type string, cz_fips long")
+    result = storytelling.union_all(storytelling.extreme_vs_storms(spark, classified, storms))
+    hits = {r.dim_2: r.value for r in result.filter("dim_1 = 'KELP' AND metric = 'days_with_storm_report_pct'")
+            .collect()}
+    assert hits == {"EXTREME": 100.0, "NORMAL": 0.0}

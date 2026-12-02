@@ -11,7 +11,8 @@ validator (OKLab Delta E, simulated protan, deutan and tritan vision):
                      (ordinal ramp, monotone lightness, light end above 2:1 contrast on white).
     TOPIC_COLORS     the four Silver topics, a fixed colour per topic in both dashboards (categorical
                      order that passes the adjacent-pair CVD check).
-    STATION_COLORS   one colour per station (adjacent pairs pass the CVD check); ALL is grey on purpose.
+    STATION_COLORS   the outlier chart compares all stations (ALL, grey on purpose) with one picked station
+                     (worst Delta E 8.8, tritan; grey is the only colour below the chroma floor, by design).
     STATUS           good / warning / critical of the governance thresholds, always shown with an icon and
                      a word as well.
 """
@@ -38,9 +39,9 @@ TOPIC_COLORS = {"weather_alerts": "#257de0", "station_observations": "#f47230",
 TOPIC_TEXT = {"weather_alerts": "F3 NWS alerts", "station_observations": "F4 NWS observations",
               "daily_summaries": "F2 GHCN-Daily", "storm_events": "F1 Storm Events"}
 
-# Stations: one fixed colour each; ALL (the whole topic) is grey because it is an aggregate. Stations added
-# later (config/pipeline.yaml accepts "all") get NEUTRAL until they are given a colour here.
-STATION_COLORS = {"ALL": "#5f5f5f", "KAUS": "#ee7fac", "KDFW": "#6a4ce2", "KIAH": "#008a17"}
+# ALL (the whole topic) is grey because it is an aggregate. With 46 stations one colour per station is not
+# readable, so the station picked in the dropdown always takes the same highlight colour.
+STATION_COLORS = {"ALL": "#5f5f5f", "SELECTED": "#6a4ce2"}
 
 METHOD_COLORS = {"API": "#257de0", "web scraping": "#f47230"}
 STATUS = {"good": ("#0aac23", "✔", "OK"), "warning": ("#d28e05", "▲", "Watch"),

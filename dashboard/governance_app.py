@@ -23,8 +23,7 @@ from dash import Dash, Input, Output, State, ctx, dcc, html, no_update
 from dashboard.common import components as ui
 from dashboard.common import governance_prep as prep
 from dashboard.common.data import GoldFileMissing, computed_at, load
-from dashboard.common.palette import (NEUTRAL, STATION_COLORS, STATUS, TEXT_MUTED, TOPIC_COLORS, TOPIC_ORDER,
-                                      TOPIC_TEXT)
+from dashboard.common.palette import STATION_COLORS, STATUS, TEXT_MUTED, TOPIC_COLORS, TOPIC_ORDER, TOPIC_TEXT
 from dashboard.common.theme import day_axis, empty_figure, finish
 
 KIND = "governance"
@@ -59,27 +58,30 @@ def null_rate_figure(gold, file_name, topic="all", include_zero=False):
                   height=height, subtitle=subtitle)
 
 
-def outlier_figure(gold, file_name):
+def outlier_figure(gold, file_name, station="all"):
     rows = prep.outlier_rates(gold)
     if rows.empty:
         return empty_figure("No outlier checks in this Gold file.")
     rows["check"] = rows["flag"] + " · " + rows["topic"].map(TOPIC_TEXT)
     order = rows[rows["station"] == "ALL"].sort_values("flagged_pct")["check"].tolist()
+    # One series per station is unreadable with 46 stations: the whole topic, plus the station picked, if any.
+    shown = ["ALL"] if station == "all" else ["ALL", station]
     fig = go.Figure()
-    stations = ["ALL"] + sorted(s for s in rows["station"].unique() if s != "ALL")
-    for station in stations:
-        part = rows[rows["station"] == station].set_index("check").reindex(order).dropna(subset=["flagged_pct"])
+    for code in shown:
+        name = "All stations" if code == "ALL" else code
+        part = rows[rows["station"] == code].set_index("check").reindex(order).dropna(subset=["flagged_pct"])
         fig.add_trace(go.Bar(
-            x=part["flagged_pct"], y=part.index, orientation="h", name="All stations" if station == "ALL"
-            else station, marker=dict(color=STATION_COLORS.get(station, NEUTRAL), cornerradius=4),
-            hovertemplate=f"<b>%{{y}}</b><br>{station}: %{{x:.3f}} % of records flagged<extra></extra>"))
+            x=part["flagged_pct"], y=part.index, orientation="h", name=name,
+            marker=dict(color=STATION_COLORS["ALL" if code == "ALL" else "SELECTED"], cornerradius=4),
+            hovertemplate=f"<b>%{{y}}</b><br>{name}: %{{x:.3f}} % of records flagged<extra></extra>"))
     limit = prep.load_thresholds()["outlier_flagged_pct"]["limit"]
     fig.add_vline(x=limit, line_dash="dash", line_color=STATUS["warning"][0])
     fig.update_layout(barmode="group", bargroupgap=0.08)
-    top = max(limit, rows["flagged_pct"].max()) * 1.15
+    top = max(limit, rows.loc[rows["station"].isin(shown), "flagged_pct"].max()) * 1.15
     fig.update_xaxes(title_text="Records flagged by the check (%)", range=[0, top], ticksuffix=" %")
     fig.update_yaxes(title_text=None, categoryorder="array", categoryarray=order)
-    return finish(fig, "Outlier rate per numeric check and station",
+    title = "Outlier rate per numeric check" + ("" if station == "all" else f" · {station} against all stations")
+    return finish(fig, title,
                   source(file_name, "section outlier_rate"),
                   height=max(360, 140 + 34 * len(order)),
                   subtitle=f"Checks: IQR, Z-score, range and NCEI QC flags. Dashed line: {limit:g} % threshold. "
@@ -146,7 +148,8 @@ def completeness_figure(gold, file_name, metric="days_present_pct"):
     fig.update_xaxes(title_text="Year", type="category", tickangle=-45, showgrid=False)
     fig.update_yaxes(title_text="Station", showgrid=False)
     return finish(fig, f"Station completeness per year · {COMPLETENESS_METRICS[metric]}",
-                  source(file_name, "section station_completeness (F2 GHCN-Daily)"), height=300,
+                  source(file_name, "section station_completeness (F2 GHCN-Daily)"),
+                  height=max(300, 120 + 16 * len(matrix)),  # one readable row per station (46 with "all")
                   subtitle="The indicator needs the 1991-2020 baseline: gaps there weaken a station's percentiles.")
 
 
@@ -215,7 +218,9 @@ def layout():
                                       value=[], switch=True), md=5, className="pt-1"),
             ]), note="Wind gust and short-term precipitation are never reported by the NWS at our stations, "
                      "so precipitation comes from GHCN-Daily."), lg=7, className="mb-3"),
-            dbc.Col(ui.chart_card("outlier-chart"), lg=5, className="mb-3"),
+            dbc.Col(ui.chart_card("outlier-chart", controls=dcc.Dropdown(
+                id="outlier-station", options=[{"label": "All stations", "value": "all"}], value="all",
+                clearable=False, style={"maxWidth": "360px"})), lg=5, className="mb-3"),
         ]),
         ui.section_title("Volume and timeliness", "Is data arriving as the schedule expects?"),
         dbc.Row([
@@ -286,10 +291,18 @@ def update_null(data, topic, zero):
     return empty_figure("No Gold data") if gold is None else null_rate_figure(gold, name, topic, "zero" in zero)
 
 
-@app.callback(Output("outlier-chart", "figure"), Input("gold-file", "data"))
-def update_outliers(data):
+@app.callback(Output("outlier-station", "options"), Input("gold-file", "data"))
+def update_outlier_stations(data):
+    """Stations with outlier checks in the Gold file (the list follows config/pipeline.yaml)."""
+    gold, _ = _gold(data)
+    codes = [] if gold is None else sorted(s for s in prep.outlier_rates(gold)["station"].unique() if s != "ALL")
+    return [{"label": "All stations", "value": "all"}] + [{"label": code, "value": code} for code in codes]
+
+
+@app.callback(Output("outlier-chart", "figure"), Input("gold-file", "data"), Input("outlier-station", "value"))
+def update_outliers(data, station):
     gold, name = _gold(data)
-    return empty_figure("No Gold data") if gold is None else outlier_figure(gold, name)
+    return empty_figure("No Gold data") if gold is None else outlier_figure(gold, name, station)
 
 
 @app.callback(Output("volume-chart", "figure"), Input("gold-file", "data"), Input("volume-scale", "value"))

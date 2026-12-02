@@ -70,12 +70,16 @@ def narrative_card(story):
 
 
 MAP_HEIGHT = 580  # tall enough for Texas to fill the card next to the key findings
+CARD_LIMIT = 6    # station cards: two rows of three; the map shows every station
 
 
 def map_figure(story, file_name):
     now = prep.current(story)
     if now.empty:
         return empty_figure("No current observations in this Gold file.", height=MAP_HEIGHT)
+    # Codes are written only for the stations with a card: with 46 stations the labels overlap around Dallas and
+    # Houston. The hover names every station.
+    labelled = set(prep.card_stations(now, prep.latest_classes(story), CARD_LIMIT)[0]["icao"])
     fig = go.Figure()
     for has_alert, name in [(False, "No active alert"), (True, "Inside an active NWS alert")]:
         part = now[(now["active_alerts"] > 0) == has_alert]
@@ -91,7 +95,8 @@ def map_figure(story, file_name):
                  f"{('Alerts: ' + r.alert_events) if r.alert_events else 'No active alert'}<br>"
                  f"Observed {r.observed_at:%b %d %H:%M} UTC" for r in part.itertuples()]
         fig.add_trace(go.Scattergeo(
-            lon=part["longitude"], lat=part["latitude"], text=part["icao"], mode="markers+text",
+            lon=part["longitude"], lat=part["latitude"], mode="markers+text",
+            text=[code if code in labelled else "" for code in part["icao"]],
             textposition="top center", name=name, hovertext=hover, hoverinfo="text",
             marker=dict(size=16, color=colors, symbol="diamond" if has_alert else "circle",
                         line=dict(width=2, color="#ffffff"))))
@@ -108,9 +113,12 @@ def map_figure(story, file_name):
 
 def station_cards(story):
     now = prep.current(story)
+    if now.empty:
+        return []
     last = prep.latest_classes(story)
-    cards = []
-    for r in now.itertuples():
+    picked, summary = prep.card_stations(now, last, CARD_LIMIT)
+    cards = [dbc.Col(html.P(summary, className="small mb-2", style={"color": TEXT_MUTED}), width=12)]
+    for r in picked.itertuples():
         days = last[last["icao"] == r.icao].set_index("element")
         day = days["date"].max()
         history = []
@@ -317,11 +325,12 @@ def keyword_figure(story, file_name, choice="alert_words", top=20):
 
 # ---------------------------------------------------------------- 5. indicator against storm reports
 
-def storms_match_figure(story, file_name):
+def storms_match_figure(story, file_name, station="all"):
     table = prep.extreme_vs_storms(story)
     if table.empty:
         return empty_figure("No storm match rows in this Gold file.")
-    order = ["ALL"] + sorted(s for s in table["station"].unique() if s != "ALL")
+    # All stations, plus the station picked in the dropdown: 46 stations side by side are unreadable.
+    order = ["ALL"] if station == "all" else ["ALL", station]
     names = {s: ("All stations" if s == "ALL" else s) for s in order}
     fig = go.Figure()
     for cls in CLASS_ORDER:
@@ -475,7 +484,9 @@ def layout():
         ui.section_title("5. Does our label match real impacts?",
                          "Past EXTREME days next to NOAA storm reports of the same county"),
         dbc.Row([
-            dbc.Col(ui.chart_card("storms-chart"), lg=6, className="mb-3"),
+            dbc.Col(ui.chart_card("storms-chart", controls=dcc.Dropdown(
+                id="storms-station", options=[{"label": "All stations", "value": "all"}], value="all",
+                clearable=False, style={"maxWidth": "360px"})), lg=6, className="mb-3"),
             dbc.Col(ui.chart_card("storm-volume-chart"), lg=6, className="mb-3"),
         ]),
         ui.section_title("6. Where the data come from", "How big, how long and how serious is each source?"),
@@ -519,17 +530,18 @@ def _story(data):
 
 @app.callback(Output("narrative", "children"), Output("station-cards", "children"), Output("map-chart", "figure"),
               Output("story-station", "options"), Output("band-station", "options"), Output("band-station", "value"),
-              Input("gold-file", "data"), State("band-station", "value"))
+              Output("storms-station", "options"), Input("gold-file", "data"), State("band-station", "value"))
 def update_overview(data, band_station):
     story, name = _story(data)
     if story is None:
-        return None, [], empty_figure("No Gold data"), [], [], None
+        return None, [], empty_figure("No Gold data"), [], [], None, []
     stations = prep.stations(story)
     options = [{"label": f"{code} · {label.title()}", "value": code} for code, label in stations.items()]
     if band_station not in stations:
         band_station = "KDFW" if "KDFW" in stations else next(iter(stations), None)
-    return (narrative_card(story), station_cards(story), map_figure(story, name),
-            [{"label": "All stations", "value": "all"}] + options, options, band_station)
+    with_all = [{"label": "All stations", "value": "all"}] + options
+    return (narrative_card(story), station_cards(story), map_figure(story, name), with_all, options, band_station,
+            with_all)
 
 
 @app.callback(Output("donut-chart", "figure"), Output("trend-chart", "figure"), Input("gold-file", "data"),
@@ -564,14 +576,19 @@ def update_keywords(data, choice):
     return empty_figure("No Gold data") if story is None else keyword_figure(story, name, choice)
 
 
-@app.callback(Output("storms-chart", "figure"), Output("storm-volume-chart", "figure"),
-              Output("sources-chart", "figure"), Output("source-severity-chart", "figure"), Input("gold-file", "data"))
+@app.callback(Output("storms-chart", "figure"), Input("gold-file", "data"), Input("storms-station", "value"))
+def update_storm_match(data, station):
+    story, name = _story(data)
+    return empty_figure("No Gold data") if story is None else storms_match_figure(story, name, station)
+
+
+@app.callback(Output("storm-volume-chart", "figure"), Output("sources-chart", "figure"),
+              Output("source-severity-chart", "figure"), Input("gold-file", "data"))
 def update_storms(data):
     story, name = _story(data)
     if story is None:
-        return [empty_figure("No Gold data")] * 4
-    return (storms_match_figure(story, name), storm_volume_figure(story, name), sources_figure(story, name),
-            source_severity_figure(story, name))
+        return [empty_figure("No Gold data")] * 3
+    return storm_volume_figure(story, name), sources_figure(story, name), source_severity_figure(story, name)
 
 
 if __name__ == "__main__":

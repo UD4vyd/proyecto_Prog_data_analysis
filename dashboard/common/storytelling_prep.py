@@ -13,6 +13,9 @@ ELEMENT_TEXT = {"TMAX": "Daily maximum temperature", "TMIN": "Daily minimum temp
                 "PRCP": "Daily precipitation"}
 ELEMENT_UNIT = {"TMAX": "°C", "TMIN": "°C", "PRCP": "mm"}
 EXPECTED_HIGH_PCT = 10.0  # by construction 10 % of baseline days are above p90
+PERCENTILES = ["p01", "p10", "p90", "p99"]
+TIER = {"UNUSUAL": 1, "EXTREME": 2}  # rank of the broad classes in the station priority (NORMAL and others 0)
+ALERT_NAMES = 5  # stations named in the alert finding of the narrative; the rest are only counted
 
 
 def broad_class(label):
@@ -76,12 +79,20 @@ def station_days(story, station, element):
 
 
 def latest_classes(story):
-    """Class of the last classified day of each station and element (GHCN-Daily arrives a few days late)."""
+    """Class, value and baseline percentiles of the last classified day of each station and element (GHCN-Daily
+    arrives a few days late)."""
     rows = section(story, "station_day_class")
-    rows = rows[rows["metric"] == "observed"]
-    last = rows.sort_values("period").groupby(["dim_1", "dim_2"]).tail(1)
-    return last[["dim_1", "dim_2", "period", "value", "label"]] \
-        .rename(columns={"dim_1": "icao", "dim_2": "element", "period": "date"}).reset_index(drop=True)
+    keys = ["dim_1", "dim_2", "period"]
+    last = rows[rows["metric"] == "observed"].sort_values("period").groupby(["dim_1", "dim_2"]).tail(1)
+    last = last[keys + ["value", "label"]]
+    # Percentiles of those days only: merging first avoids pivoting the whole section (46 stations since 2021).
+    pct = rows[rows["metric"].isin(PERCENTILES)].merge(last[keys], on=keys)
+    if pct.empty:
+        last = last.assign(**{name: float("nan") for name in PERCENTILES})
+    else:
+        wide = pct.pivot_table(index=keys, columns="metric", values="value").reindex(columns=PERCENTILES)
+        last = last.merge(wide.reset_index(), on=keys, how="left")
+    return last.rename(columns={"dim_1": "icao", "dim_2": "element", "period": "date"}).reset_index(drop=True)
 
 
 def current(story):
@@ -99,6 +110,60 @@ def current(story):
         wide["active_alerts"] = 0.0
     wide["active_alerts"] = wide["active_alerts"].fillna(0)
     return wide.sort_values("icao").reset_index(drop=True)
+
+
+def ranked_stations(now, last):
+    """Stations of current() in priority order, shared by the station cards, the map labels and the narrative.
+
+    Order: active alert (highest severity first; unknown severity counts as Moderate, as in the map), then
+    EXTREME before UNUSUAL on the last complete day, then how far that value is outside its usual range, then
+    the station code, so the order is stable between refreshes. `last` is latest_classes(). Adds the columns
+    severity, tier, distance and flagged (active alert or a day that is not normal).
+    """
+    if now.empty:
+        return now.assign(severity=[], tier=[], distance=[], flagged=[])
+    alert = now["active_alerts"] > 0
+    # The column is missing when no station has an alert (pivot_table drops all-NaN metrics).
+    severity = now["max_severity"] if "max_severity" in now else pd.Series(float("nan"), index=now.index)
+    elements = last.assign(tier=broad_class(last["label"]).map(TIER).fillna(0))
+    high = last["label"].str.endswith("_HIGH", na=False)
+    low = last["label"].str.endswith("_LOW", na=False)
+    # Distance outside p10-p90 as a share of the p1-p99 range of that date, so degrees and millimetres compare.
+    outside = (last["value"] - last["p90"]).where(high, (last["p10"] - last["value"]).where(low, 0.0))
+    width = (last["p99"] - last["p01"]).where(lambda w: w > 0)
+    elements["distance"] = (outside / width).fillna(0.0)
+    # Each station keeps its element of the highest tier and, inside that tier, the farthest from the usual range.
+    strongest = elements.sort_values(["tier", "distance"]).groupby("icao").tail(1).set_index("icao")
+    ranked = now.assign(severity=severity.fillna(2).where(alert, 0),
+                        tier=now["icao"].map(strongest["tier"]).fillna(0),
+                        distance=now["icao"].map(strongest["distance"]).fillna(0.0))
+    ranked["flagged"] = alert | (ranked["tier"] > 0)
+    return ranked.sort_values(["severity", "tier", "distance", "icao"], ascending=[False, False, False, True]) \
+        .reset_index(drop=True)
+
+
+def _stations_text(count):
+    return f"{count} station" + ("" if count == 1 else "s")
+
+
+def card_stations(now, last, limit=6):
+    """The most urgent stations for the station cards (order of ranked_stations) and a summary line.
+
+    With 46 stations one card each is too many: only stations with an active alert or a day that is not normal
+    get a card, at most `limit`, and the summary counts the rest. The map still shows every station.
+    """
+    ranked = ranked_stations(now, last)
+    flagged = ranked[ranked["flagged"]]
+    total, count = len(ranked), len(flagged)
+    what = "an active NWS alert or an unusual or extreme last complete day"
+    if not count:
+        return flagged, f"No station has {what}; the map shows all {total}."
+    first = (f"Showing the {limit} most urgent of {_stations_text(count)} with {what}." if count > limit
+             else f"{_stations_text(count)} {'has' if count == 1 else 'have'} {what}.")
+    rest = total - count
+    second = (f"{_stations_text(rest)} {'has' if rest == 1 else 'have'} neither; the map shows all {total}." if rest
+              else f"The map shows all {total}.")
+    return flagged.head(limit), f"{first} {second}"
 
 
 def alerts_daily(story):
@@ -212,13 +277,17 @@ def narrative(story):
     findings = []
     now = current(story)
     if not now.empty:
-        with_alert = now[now["active_alerts"] > 0]
+        # Same order as the station cards, so both name the same stations first.
+        ranked = ranked_stations(now, latest_classes(story))
+        with_alert = ranked[ranked["active_alerts"] > 0]
         when = now["observed_at"].max()
         if with_alert.empty:
             findings.append(f"Right now no official NWS alert covers any of the {len(now)} stations "
                             f"(latest observations {when:%b %d, %H:%M} UTC).")
         else:
-            names = ", ".join(f"{r.icao} ({r.alert_events})" for r in with_alert.itertuples())
+            names = ", ".join(f"{r.icao} ({r.alert_events})" for r in with_alert.head(ALERT_NAMES).itertuples())
+            if len(with_alert) > ALERT_NAMES:
+                names += f" and {len(with_alert) - ALERT_NAMES} more"
             verb = "is" if len(with_alert) == 1 else "are"
             findings.append(f"Right now {len(with_alert)} of {len(now)} stations {verb} inside an active NWS alert: "
                             f"{names}.")

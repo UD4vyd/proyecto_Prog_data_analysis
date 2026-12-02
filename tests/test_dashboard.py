@@ -118,6 +118,67 @@ def test_narrative_says_one_station_is(monkeypatch):
     findings = sp.narrative(gold([]))["findings"]
     assert findings[0] == "Right now 1 of 3 stations is inside an active NWS alert: KAUS (Wind Advisory)."
 
+def test_latest_classes_carries_the_percentiles_of_the_last_day():
+    frame = gold([("station_day_class", "daily_summaries", day, "KDFW", "TMAX", metric, value, label)
+                  for day, observed, label in [("2025-07-01", 20.0, "NORMAL"), ("2025-07-02", 36.0, "EXTREME_HIGH")]
+                  for metric, value in [("observed", observed), ("p01", 0.0), ("p10", 10.0), ("p90", 30.0),
+                                        ("p99", 35.0)]
+                  for label in [label if metric == "observed" else None]])
+    last = sp.latest_classes(frame).iloc[0]
+    assert last["date"] == pd.Timestamp("2025-07-02") and last["label"] == "EXTREME_HIGH"
+    assert (last["p01"], last["p10"], last["p90"], last["p99"]) == (0.0, 10.0, 30.0, 35.0)
+    assert list(sp.latest_classes(gold([])).columns) == ["icao", "element", "date", "value", "label",
+                                                         "p01", "p10", "p90", "p99"]
+
+
+def test_cards_show_the_most_urgent_stations_first():
+    """Alert severity first (unknown counts as Moderate), then EXTREME before UNUSUAL, then the distance outside
+    the usual range, then the station code."""
+    nan = float("nan")
+    alerts = {"KAAA": nan, "KBBB": 3.0}  # KAAA has an alert of unknown severity
+    codes = ["KIII", "KHHH", "KGGG", "KFFF", "KEEE", "KDDD", "KCCC", "KBBB", "KAAA"]  # not in the expected order
+    now = pd.DataFrame({"icao": codes, "active_alerts": [1.0 if c in alerts else 0.0 for c in codes],
+                        "max_severity": [alerts.get(c, nan) for c in codes]})
+    usual = {"p01": 0.0, "p10": 10.0, "p90": 30.0, "p99": 35.0}  # p1-p99 range of 35 degrees
+    dry = {"p01": 0.0, "p10": 0.0, "p90": 0.0, "p99": 0.0}  # PRCP in a dry season: zero width, distance 0
+    last = pd.DataFrame([
+        {"icao": "KAAA", "element": "TMAX", "value": 20.0, "label": "NORMAL", **usual},
+        {"icao": "KBBB", "element": "TMAX", "value": 20.0, "label": "NORMAL", **usual},
+        {"icao": "KCCC", "element": "TMAX", "value": 36.0, "label": "EXTREME_HIGH", **usual},  # 6 / 35
+        {"icao": "KDDD", "element": "TMIN", "value": 1.0, "label": "UNUSUAL_LOW", **usual},    # 9 / 35, farther
+        {"icao": "KEEE", "element": "TMAX", "value": 33.0, "label": "UNUSUAL_HIGH", **usual},  # 3 / 35
+        {"icao": "KFFF", "element": "TMAX", "value": 33.0, "label": "UNUSUAL_HIGH", **usual},  # tie with KEEE
+        {"icao": "KGGG", "element": "TMAX", "value": 20.0, "label": "NORMAL", **usual},
+        {"icao": "KHHH", "element": "TMAX", "value": 20.0, "label": "NO_BASELINE",
+         "p01": nan, "p10": nan, "p90": nan, "p99": nan},
+        {"icao": "KIII", "element": "PRCP", "value": 3.0, "label": "UNUSUAL_HIGH", **dry},
+    ])
+    picked, summary = sp.card_stations(now, last, limit=4)
+    assert picked["icao"].tolist() == ["KBBB", "KAAA", "KCCC", "KDDD"]
+    assert summary == ("Showing the 4 most urgent of 7 stations with an active NWS alert or an unusual or extreme "
+                       "last complete day. 2 stations have neither; the map shows all 9.")
+    picked, summary = sp.card_stations(now, last, limit=10)
+    assert picked["icao"].tolist() == ["KBBB", "KAAA", "KCCC", "KDDD", "KEEE", "KFFF", "KIII"]
+    assert summary.startswith("7 stations have an active NWS alert")
+    quiet = pd.DataFrame({"icao": ["KAUS", "KDFW"], "active_alerts": [0.0, 0.0]})  # no max_severity column
+    picked, summary = sp.card_stations(quiet, sp.latest_classes(gold([])))
+    assert picked.empty
+    assert summary == ("No station has an active NWS alert or an unusual or extreme last complete day; "
+                       "the map shows all 2.")
+
+
+def test_narrative_names_five_stations_in_card_order(monkeypatch):
+    codes = ["KAAA", "KBBB", "KCCC", "KDDD", "KEEE", "KFFF", "KGGG", "KHHH"]
+    now = pd.DataFrame({"icao": codes, "active_alerts": 1.0, "max_severity": [1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0],
+                        "alert_events": "Heat Advisory", "observed_at": pd.Timestamp("2026-11-27 18:00", tz="UTC")})
+    monkeypatch.setattr(sp, "current", lambda story: now)
+    cards = sp.card_stations(now, sp.latest_classes(gold([])), limit=5)[0]["icao"].tolist()
+    assert cards == ["KDDD", "KHHH", "KCCC", "KGGG", "KBBB"]
+    findings = sp.narrative(gold([]))["findings"]
+    assert findings[0] == ("Right now 8 of 8 stations are inside an active NWS alert: "
+                           + ", ".join(f"{code} (Heat Advisory)" for code in cards) + " and 3 more.")
+
+
 def test_source_severity_puts_api_sources_first():
     frame = gold([
         ("source_severity", "storm_events", None, "F1 Storm Events", "web scraping", "records", 9.0, "LOW"),
@@ -181,3 +242,38 @@ def test_source_severity_figure(apps):
     fig.to_dict()
     assert [trace.name.split(":")[0] for trace in fig.data] == ["Low", "Medium", "High"]
     assert not story_app.source_severity_figure(gold([]), "old.parquet").layout.title.text  # placeholder
+
+
+def test_station_charts_stay_readable_with_46_stations(apps):
+    """With every station of config/stations.csv, the charts show all stations plus at most one picked station,
+    and the map writes the code only for the stations of the cards."""
+    gov_app, story_app = apps[0], apps[1]
+    stations = pd.read_csv(data.PROJECT_DIR / "config" / "stations.csv")
+    codes = stations["icao"].tolist()
+    governance = gold(
+        [("outlier_rate", "daily_summaries", None, "tmax_outlier", code, "flagged_pct", 0.5, None)
+         for code in ["ALL"] + codes]
+        + [("station_completeness", "daily_summaries", "2025-01-01", code, None, "days_present_pct", 99.0, None)
+           for code in codes])
+    assert [trace.name for trace in gov_app.outlier_figure(governance, "g.parquet").data] == ["All stations"]
+    picked = gov_app.outlier_figure(governance, "g.parquet", "KELP")
+    assert [trace.name for trace in picked.data] == ["All stations", "KELP"]
+    assert gov_app.completeness_figure(governance, "g.parquet").layout.height > 300
+    story = gold(
+        [("extreme_vs_storms", "storm_events", None, code, cls, metric, 10.0, None)
+         for code in ["ALL"] + codes for cls in ["NORMAL", "UNUSUAL", "EXTREME"]
+         for metric in ["station_days", "days_with_storm_report_pct"]]
+        + [("current_situation", "station_observations", "2026-12-01", r.icao, r.name, metric, value,
+            "2026-12-02T04:40Z")
+           for r in stations.itertuples()
+           for metric, value in [("temperature_c", 14.0), ("relative_humidity_pct", 80.0), ("wind_speed_ms", 2.0),
+                                 ("latitude", r.lat), ("longitude", r.lon)]]
+        + [("current_situation", "weather_alerts", "2026-12-01", r.icao, r.name, "active_alerts",
+            1.0 if r.icao == "KELP" else 0.0, "Wind Advisory" if r.icao == "KELP" else "")
+           for r in stations.itertuples()])
+    assert {x for trace in story_app.storms_match_figure(story, "s.parquet").data for x in trace.x} == {"All stations"}
+    assert {x for trace in story_app.storms_match_figure(story, "s.parquet", "KELP").data
+            for x in trace.x} == {"All stations", "KELP"}
+    labels = {text for trace in story_app.map_figure(story, "s.parquet").data for text in trace.text if text}
+    assert labels == {"KELP"}
+    assert len(story_app.station_cards(story)) == 2  # the summary line and the KELP card
