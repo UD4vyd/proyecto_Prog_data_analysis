@@ -1,0 +1,472 @@
+%------------------
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts                         % Enable \thanks
+\usepackage{cite}                                    % Numeric citations
+\usepackage[cmex10]{amsmath}                         % Math
+\usepackage{amssymb}                                 % Math symbols
+\usepackage{graphicx}                                % Include figures
+\usepackage{hyperref}                                % Clickable links
+\usepackage{enumitem}                                % Customized lists
+\usepackage{tikz}                                    % Diagrams and drawings
+\usepackage{booktabs}                                % Table rules
+\usepackage{url}
+\hypersetup{hidelinks}
+
+\title{\LARGE \bf How Unusual Is Today? A Medallion Pipeline for\\Station-Level Extreme Weather Monitoring in Texas}
+
+\author{\IEEEauthorblockN{Andr\'es~Mendoza}
+    \IEEEauthorblockA{Dept. of Computer Engineering\\
+    Universidad Distrital Francisco Jos\'e de Caldas\\
+    Email: anmendozas@udistrital.edu.co}
+    \and
+    \IEEEauthorblockN{David~Mart\'inez}
+    \IEEEauthorblockA{Dept. of Computer Engineering\\
+    Universidad Distrital Francisco Jos\'e de Caldas\\
+    Email: dmartinezr@udistrital.edu.co}
+    \and
+    \IEEEauthorblockN{Juan~Escall\'on}
+    \IEEEauthorblockA{Dept. of Computer Engineering\\
+    Universidad Distrital Francisco Jos\'e de Caldas\\
+    Email: jdescallong@udistrital.edu.co}
+}
+
+\begin{document}
+\maketitle
+
+%% ------------ Abstract ------------
+\begin{abstract}
+Official weather warnings tell emergency managers in Texas when a hazard is expected, but not how unusual the
+conditions measured at a given station are compared with that station's own climate. We built a Medallion
+(Bronze, Silver, Gold) data pipeline, orchestrated with Apache Airflow and processed with PySpark, that integrates
+four public NOAA sources (two REST APIs, a daily station archive and a scraped bulk-file listing), classifies every
+station-day at 46 first-order stations against its 1991--2020 percentiles, and serves the results through a data
+governance dashboard and a storytelling dashboard. At the 34 stations with an adequate baseline, 17.6\,\% of the
+days since 2021 had a maximum temperature above the local 90th percentile (10\,\% expected), and days labelled
+EXTREME had a storm report in the station's county or zone 5.0 times as often as normal days, while the governance
+layer exposed and removed duplicate rates of up to 28\,\%.
+\end{abstract}
+
+%% ------------ Keywords ------------
+\begin{IEEEkeywords}
+Data pipelines, Medallion architecture, Apache Airflow, PySpark, data quality, climate extremes,
+percentile thresholds, dashboards
+\end{IEEEkeywords}
+
+%% ------------ Sections ------------
+\section{Introduction}
+
+Texas is exposed to almost every type of weather hazard found in the continental United States: heat waves,
+hard freezes, flash floods, hail, tornadoes and tropical cyclones. Recent events show how costly these hazards can
+be. In February 2021, Winter Storm Uri caused a statewide electricity crisis that left millions of customers without
+power during sub-freezing temperatures~\cite{busby2021}, and in August 2017 Hurricane Harvey produced rainfall totals
+whose probability had increased substantially with climate change~\cite{emanuel2017}; the George Bush
+Intercontinental Airport station alone recorded 408\,mm on 27 August 2017 in the data used in this work. The Sixth
+Assessment Report of the IPCC concludes that hot extremes have become more frequent and more intense across most land
+regions since the 1950s~\cite{seneviratne2021}.
+
+The National Weather Service (NWS) issues watches, warnings and advisories in the Common Alerting Protocol
+(CAP)~\cite{cap12}, each with a severity from Minor to Extreme. A warning, however, answers a different question from
+the one an emergency-management analyst often has: \emph{is the weather at this place unusual for this time of
+year?} Answering it requires the long-term history of the same station, current observations, the active warnings
+and, to check that the answer means something, records of the impacts that actually occurred. In the United States
+these data are public, but they are published by different services, in different formats (JSON, GeoJSON, compressed
+CSV), with different update cycles and with quality problems of their own.
+
+Two bodies of work are relevant. In climate science, extremes are commonly defined relative to the local climate
+through percentile thresholds computed over a reference period, as in the indices of the Expert Team on Climate Change
+Detection and Indices (ETCCDI)~\cite{zhang2011}; heat-wave definitions follow the same logic~\cite{perkins2013}, and
+the World Meteorological Organization recommends 1991--2020 as the current standard reference
+period~\cite{wmo2017}. These indices are usually computed offline on curated datasets such as
+GHCN-Daily~\cite{menne2012}. In data engineering, lakehouse architectures~\cite{armbrust2021} organise data in
+layers of increasing refinement, commonly named Bronze, Silver and Gold (the Medallion architecture~\cite{medallion}),
+with workflow orchestrators such as Apache Airflow~\cite{airflow} and distributed engines such as Apache
+Spark~\cite{zaharia2016}. Data quality research provides the dimensions used to judge whether such data can be
+trusted, among them completeness, timeliness and consistency~\cite{wang1996,batini2009}.
+
+Operational tools rarely combine both views: climate indices are seldom computed on live, multi-source data, and
+dashboards rarely show the quality of the data behind the numbers they display. This paper describes a system that
+does both for Texas. Its contributions are: (i) a reproducible, containerised pipeline that ingests four heterogeneous
+NOAA sources incrementally; (ii) a station-day classification of maximum temperature, minimum temperature and
+precipitation against 1991--2020 percentiles; (iii) a set of governance indicators computed in the Gold layer; (iv) two
+dashboards, one for data reliability and one for decision support; and (v) an evaluation of the classification
+against independent storm reports. Section~\ref{sec:methods} presents the design, Section~\ref{sec:results} the
+results, and Section~\ref{sec:conclusions} the conclusions.
+
+\section{Methods and Materials}
+\label{sec:methods}
+
+\subsection{Data Sources and Study Area}
+
+Table~\ref{tab:sources} summarises the four sources. F1, the NCEI Storm Events Database~\cite{stormevents}, is
+not exposed through an API: yearly files are published in an HTTPS directory listing and recompiled when NOAA
+revises past events, so the pipeline scrapes the listing and downloads a year again only when a new compilation
+appears. F2 is GHCN-Daily~\cite{menne2012}, obtained from the NCEI Access Data Service. F3 and F4 come from the NWS
+API~\cite{nwsapi}, which keeps observations for only about seven days, so they must be collected continuously. The
+study area comprises the 46 first-order stations of Texas that have both a GHCN-Daily identifier and an ICAO code.
+Each station is linked to its NWS forecast zone and county, which are the spatial keys of alerts and storm reports.
+
+\begin{table}[t]
+\centering
+\caption{Data sources used by the pipeline}
+\label{tab:sources}
+\footnotesize
+\begin{tabular}{@{}llll@{}}
+\toprule
+Source & Access & Format & Period used \\
+\midrule
+F1 Storm Events & Web scraping & CSV.gz & 2021--2025 \\
+F2 GHCN-Daily & REST API & JSON & 1991--2026 \\
+F3 NWS alerts & REST API & GeoJSON (CAP) & last days \\
+F4 NWS observations & REST API & GeoJSON & last 7 days \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{System Architecture}
+
+Fig.~\ref{fig:architecture} shows the architecture. Every component runs in Docker containers defined in a single
+Compose file~\cite{merkel2014}. Airflow runs four directed acyclic graphs (DAGs) with three kinds of trigger.
+\texttt{bronze\_ingestion} runs every hour; \texttt{silver\_processing} is started by a file sensor when a new Bronze
+file appears; and the Gold layer is split by how fast its content changes. \texttt{gold\_processing} recomputes the
+history once a day, while \texttt{gold\_current} recomputes the current situation and the alert summaries whenever
+Silver writes new alerts or observations. This last DAG uses data-aware scheduling: the Silver tasks of those two
+topics declare an Airflow Asset as output, and every successful run emits an event that triggers
+\texttt{gold\_current}, so the dashboard lags the sources by at most one ingestion cycle. Both Gold DAGs share a
+one-slot pool, so only one Spark driver (about 3\,GB of memory) runs at a time on the host. The two dashboards run in
+a separate image and only read Gold files.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+    font=\footnotesize,
+    srcbox/.style={draw, rounded corners=2pt, align=left, minimum width=2.9cm, minimum height=0.85cm, inner sep=3pt},
+    layer/.style={draw, rounded corners=3pt, align=center, minimum width=2.3cm, minimum height=4.1cm, inner sep=3pt},
+    outbox/.style={draw, rounded corners=2pt, align=center, minimum width=2.6cm, minimum height=0.9cm, inner sep=3pt},
+    dag/.style={draw, rounded corners=2pt, fill=gray!8, align=center, minimum height=0.7cm, inner sep=2pt, font=\scriptsize},
+    arr/.style={-{latex}, thick}]
+  % Sources
+  \node[srcbox] (f1) at (0, 1.65)  {\textbf{F1 Storm Events}\\web scraping, CSV.gz};
+  \node[srcbox] (f2) at (0, 0.55)  {\textbf{F2 GHCN-Daily}\\REST API, since 1991};
+  \node[srcbox] (f3) at (0, -0.55) {\textbf{F3 NWS alerts}\\REST API, CAP};
+  \node[srcbox] (f4) at (0, -1.65) {\textbf{F4 NWS observations}\\REST API, $\sim$7 days};
+  % Layers
+  \node[layer, fill=orange!25] (bronze) at (3.4, 0) {\textbf{Bronze}\\[2pt]raw responses\\+ HTTP headers\\(JSON, per run)};
+  \node[layer, fill=gray!25]   (silver) at (6.4, 0) {\textbf{Silver}\\[2pt]one schema\\per topic\\content hash,\\flags (Parquet)};
+  \node[draw, rounded corners=3pt, fill=yellow!30, minimum width=3.1cm, minimum height=4.1cm] (gold) at (9.7, 0) {};
+  \node[anchor=north] at (gold.north) {\textbf{Gold} (PySpark)};
+  \node[outbox, fill=white] (gov)  at (9.7, 1.0)  {\texttt{governance\_*}\\12 quality sections};
+  \node[outbox, fill=white] (sto)  at (9.7, -0.2) {\texttt{storytelling\_*}\\9 history sections};
+  \node[outbox, fill=white] (cur)  at (9.7, -1.4) {\texttt{current\_*}\\3 hourly sections};
+  % Dashboards
+  \node[outbox, minimum width=2.4cm, minimum height=1.2cm] (dg) at (13.3, 1.0)  {\textbf{Governance}\\dashboard\\(engineers)};
+  \node[outbox, minimum width=2.4cm, minimum height=1.2cm] (ds) at (13.3, -0.8) {\textbf{Storytelling}\\dashboard\\(analyst)};
+  % Data flow
+  \foreach \f in {f1, f2, f3, f4} \draw[arr] (\f.east) -- (bronze.west |- \f.east);
+  \draw[arr] (bronze) -- node[above] {clean} (silver);
+  \draw[arr] (silver.east |- gov) -- (gov.west);
+  \draw[arr] (silver.east |- sto) -- (sto.west);
+  \draw[arr] (silver.east |- cur) -- (cur.west);
+  \draw[arr] (gov.east) -- (dg.west);
+  \draw[arr] (sto.east) -- (ds.west |- sto.east);
+  \draw[arr] (cur.east) -- (ds.west |- cur.east);
+  % Airflow DAGs
+  \node[dag] (d1) at (3.05, 3.0) {\texttt{bronze\_ingestion}\\hourly};
+  \node[dag] (d2) at (6.05, 3.0) {\texttt{silver\_processing}\\file sensor};
+  \node[dag] (d3) at (8.75, 3.0) {\texttt{gold\_processing}\\daily};
+  \node[dag] (d4) at (10.95, 3.0) {\texttt{gold\_current}\\on Silver Assets};
+  \draw[dashed] (d1.south) -- (d1.south |- bronze.north);
+  \draw[dashed] (d2.south) -- (d2.south |- silver.north);
+  \draw[dashed] (d3.south) -- (d3.south |- gold.north);
+  \draw[dashed] (d4.south) -- (d4.south |- gold.north);
+  \draw[-{latex}, densely dotted, thick] (d2.north) to[bend left=18] node[above, font=\scriptsize] {Asset events (alerts, observations)} (d4.north);
+  \node[anchor=south west, font=\scriptsize] at (-1.45, 3.75) {Apache Airflow (four DAGs) $\cdot$ all services in Docker Compose};
+\end{tikzpicture}
+\caption{Architecture of the pipeline. Four NOAA sources feed the Bronze, Silver and Gold layers. Airflow runs four
+DAGs: hourly ingestion, sensor-triggered Silver processing, a daily Gold history and an hourly Gold current situation
+triggered by Silver Asset events. The dashboards read only Gold files.}
+\label{fig:architecture}
+\end{figure*}
+
+\subsection{Bronze and Silver Layers}
+
+\emph{Bronze.} Each response is stored byte for byte together with a metadata file holding the URL, HTTP status,
+UTC time and response headers, so that any later result can be traced to the exact answer of the source. Extraction
+is incremental: a watermark per source records the last data received, and every run re-reads an overlap window
+(3\,h for F4, 30 days for F2) to capture late or re-published values. The HTTP client identifies itself with a
+descriptive User-Agent, as the NWS requires, and honours the \texttt{Retry-After} header on HTTP 429 and 503
+responses.
+
+\emph{Silver.} One normaliser per source converts records to a canonical schema per topic (alerts, observations,
+daily summaries, storm events) in metric units and writes Parquet files. Each record receives a content hash computed
+only over source values; a record is written again only if its key is new or its hash differs, which makes repeated
+or overlapping loads idempotent. Silver marks, but never removes, suspicious values: interquartile-range and z-score
+outliers, values outside physical limits, NCEI quality flags and days with the minimum temperature above the
+maximum. Free text (alert descriptions and storm narratives) is cleaned of links, time-zone tokens and bulletin
+boilerplate before keyword analysis.
+
+\subsection{Station-Day Classification}
+
+Let $x_{s,e}(t)$ be the value of element $e \in \{\mathrm{TMAX}, \mathrm{TMIN}, \mathrm{PRCP}\}$ at station $s$ on
+day $t$. For each day of the year $d$, the baseline sample is
+\begin{equation}
+\begin{split}
+B_{s,e}(d) = \{\, x_{s,e}(t') :\ & 1991 \le \mathrm{year}(t') \le 2020,\\
+                                 & |\mathrm{doy}(t') - d| \le 7 \,\},
+\end{split}
+\end{equation}
+that is, every value of the reference period within a 15-day window centred on $d$ (about 450 values for a complete
+station), with 29 February merged into the neighbouring day. From $B_{s,e}(d)$ we compute the percentiles $P_1$,
+$P_{10}$, $P_{90}$ and $P_{99}$. A day is classified as
+\begin{equation}
+c_{s,e}(t) =
+\begin{cases}
+\textsc{Extreme} & x < P_{1} \ \text{or}\ x > P_{99},\\
+\textsc{Unusual} & P_{1} \le x < P_{10} \ \text{or}\ P_{90} < x \le P_{99},\\
+\textsc{Normal} & P_{10} \le x \le P_{90},
+\end{cases}
+\end{equation}
+with the direction (high or low) kept as an attribute. Precipitation only has an upper tail. Under a stationary
+climate, about 10\,\% of the days would exceed $P_{90}$ and 1\,\% would exceed $P_{99}$; these rates are the reference
+for the results. The window follows common practice in percentile-based indices~\cite{zhang2011} and stabilises
+the estimates for a single day of the year. Days since 1 January 2021 are classified.
+
+To compare the label with impacts, each station-day takes the strongest class over its three elements and is matched
+with the Storm Events reports of the station's county or forecast zone on the same local day, using the time zone of
+the station.
+
+\subsection{Gold Layer and Governance Indicators}
+
+Both Gold DAGs run PySpark in local mode inside the Airflow containers. They read all Silver files of a topic as
+one DataFrame, keep the latest version of each key and write Parquet files in a common long format (section, topic,
+period, two dimensions, metric, value, label and computation time). The daily DAG writes a governance file with 12
+sections and a storytelling file with the 9 history sections (classes, percentile bands, keywords, source comparison
+and storm impacts). The hourly DAG writes a current file with 3 sections: the latest observation and active alerts of
+each station, alerts per day and severity, and alerts per event type. An alert is active only if it is a real message
+(not a test), has not been cancelled or superseded by a later message, and has not expired. Files are written to a
+hidden folder and moved when complete, so a dashboard never reads a partial file, and a final task in each DAG
+validates the columns and sections of its output.
+
+Table~\ref{tab:kpis} lists the governance indicators, grouped by the data quality dimension they
+measure~\cite{wang1996,batini2009}. Thresholds are kept in a configuration file, separate from the values.
+
+\begin{table}[t]
+\centering
+\caption{Governance indicators computed in the Gold layer}
+\label{tab:kpis}
+\footnotesize
+\begin{tabular}{@{}p{1.6cm}p{6.2cm}@{}}
+\toprule
+Dimension & Indicators \\
+\midrule
+Completeness & null rate per field; days present and nulls per station and year \\
+Uniqueness & duplicate rate before and after Gold de-duplication \\
+Validity & schema compliance per Silver file; outlier rate per check and station; alert status \\
+Timeliness & hours since last ingestion per topic; hourly runs reaching Silver per day \\
+Volume & records per topic and ingestion day; text length of bulletins \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+To compare the API sources with the scraped one, every source is mapped to a common three-level scale. For F2 the
+levels are the classes \textsc{Normal}, \textsc{Unusual} and \textsc{Extreme}; for F3, Minor, Moderate, and Severe or
+Extreme alerts (cancellations, test messages and unknown severities excluded); for F1, reports without damage or
+victims, reports with property or crop damage, and reports with deaths or injuries.
+
+\subsection{Dashboards}
+
+Both dashboards are written in Dash and Plotly~\cite{dash}. The governance dashboard is aimed at the engineers of
+the pipeline and answers whether today's data can be trusted: six indicator cards with their status, null and
+outlier rates, volume, ingestion compliance, a station completeness heatmap and a summary table sorted by severity.
+The storytelling dashboard is aimed at an emergency-management analyst and moves from overview to
+detail~\cite{few2006,munzner2014} in six steps: current observations and active alerts, the distribution of classes
+since 2021, one station day by day against its percentile bands, NWS alert volume and severity, the comparison with
+storm reports, and the origin of the data. Colours were checked for colour-vision deficiencies~\cite{okabe2008}, and
+colour never carries meaning alone: shapes, icons and words duplicate it. Both applications reload the newest Gold
+files every five minutes, and the storytelling dashboard combines the daily history with the hourly current file and
+shows the update time of each; Fig.~\ref{fig:dashboards} shows them with the data of the final run.
+
+\subsection{Assumptions and Limitations}
+
+The classification assumes that the 1991--2020 baseline is representative of each station; stations with short
+records violate this assumption and are analysed separately in Section~\ref{sec:results}. GHCN-Daily stores
+temperatures in whole degrees Fahrenheit, so values in Celsius move in steps of about 0.56\,$^\circ$C and ties at the
+percentiles are frequent. Storm reports are matched by county or zone, not by distance, and their unknown damage is
+treated as no reported damage. Ingestion of the NWS sources runs only while the host machine is on.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.49\textwidth]{figures/dashboard_governance.jpg}\hfill
+\includegraphics[width=0.49\textwidth]{figures/dashboard_storytelling.jpg}
+\caption{Governance dashboard (left): indicator cards with thresholds and the null and outlier rates. Storytelling
+dashboard (right): key findings computed from the Gold layer and current observations at the stations, with separate update times for the daily history and the hourly current file. Both show the
+Gold run of 2 December 2026.}
+\label{fig:dashboards}
+\end{figure*}
+
+\section{Results \& Discussion}
+\label{sec:results}
+
+The results come from the run of 2 December 2026. Loading the 1991--2026 history of the 46 stations took 1,656
+requests to the NCEI service and about 17 minutes; Silver processed the resulting batch of 523,795 records in 51\,s, and
+the daily Gold DAG built the governance file in 54\,s and the history file in 76\,s, while \texttt{gold\_current} built the current file in 29\,s. The full test suite (47 automated tests covering normalisation, DAG structure,
+idempotency, Gold aggregations and dashboard figures) passed, and the pipeline had previously been reproduced end to
+end on a second laptop from a fresh clone of the repository.
+
+\subsection{Data Quality}
+
+Silver held 570,648 rows in 42 files, all of them compliant with the target schema of their topic, and Gold kept
+558,995 records after de-duplication. Table~\ref{tab:quality} shows that duplicates were concentrated in two topics.
+The Storm Events duplicates (28.0\,\%) came from an early version of the record hash that included the source file
+name and batch-level outlier flags; every NOAA recompilation of the 2025 file therefore looked like a new version of
+all its events. The governance indicator made the problem visible, the hash was restricted to source values, and Gold
+removes the copies already stored. The alert duplicates came from overlapping extraction windows written before the
+same fix. The new 1991--2026 load, by contrast, re-downloaded the history of three stations that were already stored
+and added only 106 duplicate rows (0.02\,\%), which confirms that the current hash makes reloads idempotent.
+
+\begin{table}[t]
+\centering
+\caption{Records and duplicate rate per topic (Gold run of 2 Dec. 2026)}
+\label{tab:quality}
+\footnotesize
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Topic & Silver rows & Gold records & Dup. before & after \\
+\midrule
+Daily summaries (F2) & 523,901 & 523,795 & 0.02\,\% & 0\,\% \\
+Storm events (F1) & 40,339 & 29,051 & 27.98\,\% & 0\,\% \\
+Observations (F4) & 5,694 & 5,637 & 1.00\,\% & 0\,\% \\
+Alerts (F3) & 714 & 512 & 28.29\,\% & 0\,\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The null rate identified fields that cannot support a chart: in F4, precipitation over 3\,h (99.98\,\%) and 1\,h
+(99.8\,\%), wind gust (91.1\,\%) and sea-level pressure (84.7\,\%) are almost always reported as null by the NWS at
+these stations; 78.5\,\% of the alerts are issued for zones and have no polygon; and 48.4\,\% of the storm reports
+have no coordinates because drought, heat and winter events are reported by zone. These values are kept as nulls
+rather than filled with zeros. The highest outlier rate was 1.84\,\% for precipitation, which reflects real storms,
+such as Hurricane Harvey, rather than errors, and is the reason outliers are flagged but kept. The timeliness
+indicators showed that no hourly run reached Silver between 29 November and 1 December, when the host machine was
+off; because the NWS API keeps only about a week of data, gaps longer than that cannot be recovered.
+
+The completeness indicator also revealed a methodological problem. Counting a year as complete when it has at least
+300 station-days, only 34 of the 46 stations have the 24 complete years (80\,\% of 1991--2020) that the WMO guideline
+requires for a normal~\cite{wmo2017}. Three air-force stations begin in 2018 and have only two baseline years; at
+these stations 8.2\,\% of the days were labelled EXTREME by maximum temperature, eight times the expected rate, simply
+because percentiles estimated from about 30 values are unstable. The pipeline still classifies all 46 stations, but
+the results below are reported for the 34 stations that meet the criterion, with the full set given for comparison.
+
+\subsection{How Unusual Has the Weather Been?}
+
+Table~\ref{tab:classes} gives the distribution of classes from 1 January 2021 to 22 November 2026. At the 34 stations,
+17.6\,\% of the days had a maximum temperature above $P_{90}$, 1.76 times the 10\,\% expected under the baseline
+climate, and 2.7\,\% exceeded $P_{99}$, against 1\,\% expected. Cold days were less frequent than expected: 6.9\,\%
+fell below $P_{10}$. Minimum temperatures show the same shift (15.9\,\% above $P_{90}$), while precipitation does not
+(8.8\,\% above $P_{90}$). Fig.~\ref{fig:annual} shows that the excess was present in every year after 2021 and peaked
+in 2023, when 23.8\,\% of the days had an unusually high maximum temperature. With all 46 stations the share above
+$P_{90}$ is the same (17.6\,\%), but the share above $P_{99}$ rises to 3.0\,\% because of the short-baseline stations.
+
+These numbers describe six years and should not be read as a trend estimate: consecutive days are correlated, and a
+formal test would require a longer period. They are, however, consistent with the warming of hot extremes reported for
+most land regions~\cite{seneviratne2021}.
+
+\begin{table}[t]
+\centering
+\caption{Share of station-days per class, 2021--2026, 34 stations with at least 24 baseline years}
+\label{tab:classes}
+\footnotesize
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+ & & \multicolumn{2}{c}{High side} & & \multicolumn{2}{c}{Low side} \\
+\cmidrule(lr){3-4}\cmidrule(lr){6-7}
+Element & Days & Unus. & Extr. & Normal & Unus. & Extr. \\
+\midrule
+TMAX & 71,502 & 15.0 & 2.7 & 75.5 & 5.9 & 1.0 \\
+TMIN & 71,504 & 13.3 & 2.6 & 78.7 & 4.5 & 0.9 \\
+PRCP & 71,112 & 7.9 & 1.0 & 91.2 & -- & -- \\
+\midrule
+Expected & & 9.0 & 1.0 & 80.0 & 9.0 & 1.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig_annual_high.pdf}
+\caption{Share of station-days above the local 90th percentile of 1991--2020, per year, at the 34 stations with an
+adequate baseline. *2026 runs to 22 November.}
+\label{fig:annual}
+\end{figure}
+
+\subsection{Does the Label Match Real Impacts?}
+
+Table~\ref{tab:storms} compares the classes with independent evidence. At the 34 stations, 15.4\,\% of the EXTREME
+station-days of 2021--2025 had a Storm Events report in the station's county or zone, against 8.3\,\% of UNUSUAL and
+3.1\,\% of NORMAL days, a ratio of 5.0 between EXTREME and NORMAL. The ordering held at every one of the 34 stations
+(and at all 46). The label was not built from storm data, so this agreement supports its use as an early signal of
+impact. The match is approximate: some reports in a large county occur far from the station, and the reporting of
+events depends on population and on the observers available.
+
+\begin{table}[t]
+\centering
+\caption{Station-days with a storm report in the county or zone, 2021--2025}
+\label{tab:storms}
+\footnotesize
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{34 stations} & \multicolumn{2}{c}{46 stations} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Class & Days & With report & Days & With report \\
+\midrule
+NORMAL & 36,163 & 3.1\,\% & 48,541 & 3.2\,\% \\
+UNUSUAL & 20,525 & 8.3\,\% & 27,017 & 8.4\,\% \\
+EXTREME & 4,274 & 15.4\,\% & 6,451 & 16.2\,\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{API and Scraped Sources on a Common Scale}
+
+On the common three-level scale the sources carry different kinds of signal. Of the 285,099 classified values of F2 (station-days times elements), 81.6\,\% are low, 15.3\,\% medium and 3.1\,\% high. Of the 459 alerts issued by the NWS for Texas in the 24 days up to 2 December 2026, only 21.4\,\% are Minor, 51.2\,\% Moderate and 27.5\,\% Severe or Extreme; the most
+frequent type was the Dense Fog Advisory (93 alerts). Of the 29,051 storm reports scraped for 2021--2025, 88.1\,\%
+list neither damage nor victims, 11.0\,\% report damage and 0.9\,\% deaths or injuries. Alerts lean to the high levels
+because they are issued only when a threat exists, whereas station-days and storm reports cover ordinary conditions as
+well. The comparison therefore describes what each source measures rather than ranking them.
+
+\subsection{Dashboards}
+
+Fig.~\ref{fig:dashboards} shows both dashboards with the Gold files of this run. The governance view summarises the
+state of the data in six cards; at the time of the capture, freshness was flagged as a breach because no new NWS alert had
+reached Silver within the limit set for that topic, while duplicates, nulls, schema compliance and outliers were within their
+thresholds. The storytelling view opens with findings computed from the Gold file on each refresh, written in plain
+language (for example, ``since 2021, unusually hot days are 1.8 times as frequent as in 1991--2020''), next to a map of
+the latest observation of each station and its alert status.
+
+
+
+\section{Conclusions}
+\label{sec:conclusions}
+
+We built and ran an end-to-end pipeline that turns four public NOAA sources, with different formats and update
+cycles, into a daily answer to the question of how unusual the weather is at 46 Texas stations. The Medallion layers
+keep every raw response, make reloads idempotent and compute governance indicators next to the analytical results. The
+indicators proved useful in practice: they exposed a hashing defect that had duplicated 28\,\% of the storm reports,
+fields that are almost always empty, gaps in hourly ingestion and, through station completeness, a set of stations
+whose baseline is too short for reliable percentiles. At the 34 stations with an adequate baseline, unusually hot days
+were 1.76 times as frequent since 2021 as in 1991--2020, and EXTREME days coincided with storm reports five times as
+often as normal days, which supports the label as a monitoring aid.
+
+Future work includes running the ingestion on an always-on scheduler so that the NWS history is not lost, enforcing a
+minimum baseline length inside the Gold layer, matching storm reports by distance instead of administrative area,
+testing for trends with methods that account for autocorrelation over a longer period, and extending the system to
+other states.
+
+\section*{Acknowledgments}
+The authors thank Prof. Carlos Andr\'es Sierra for his guidance during the course, and NOAA's National Centers for
+Environmental Information and National Weather Service for making the data used in this work publicly available.
+
+%% ------------ References ------------
+\bibliographystyle{IEEEtran}
+\bibliography{bibliography}
+
+\end{document}
