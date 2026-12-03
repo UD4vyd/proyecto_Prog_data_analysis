@@ -29,3 +29,15 @@ datalake_bronze/_staging/
 datalake_bronze/**/storm_events_*.json
 datalake_silver/.*.tmp
 datalake_gold/.*/
+
+# Bronze files of later runs (the committed samples stay tracked; the DAGs rebuild the rest)
+datalake_bronze/processed/*
+
+# LaTeX build files of the final paper
+final/paper/*.aux
+final/paper/*.log
+final/paper/*.blg
+final/paper/*.out
+final/paper/*.fls
+final/paper/*.fdb_latexmk
+final/paper/*.synctex.gz
