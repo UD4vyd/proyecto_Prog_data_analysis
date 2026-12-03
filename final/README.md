@@ -5,6 +5,8 @@ Team 5, Extreme Weather Monitoring (Texas). Tag `v1.0-final`.
 | Item | Where |
 |---|---|
 | Final paper (IEEE format) | [paper/paper.pdf](paper/paper.pdf) |
+| Presentation (13 slides) | [Final_Presentation.pdf](Final_Presentation.pdf) |
+| Poster (A1) | [Final_Poster.pdf](Final_Poster.pdf) |
 | LaTeX source and references | [paper/paper.tex](paper/paper.tex), [paper/bibliography.bib](paper/bibliography.bib) |
 | Figures of the paper | [paper/figures/](paper/figures/) (Fig. 1 also as `pipeline_architecture.png`) |
 | Script that recomputes the paper's numbers | [paper/make_figures.py](paper/make_figures.py) |

@@ -9,7 +9,8 @@ Team 5, Data Analysis Programming 2026-I, Universidad Distrital Francisco José 
 | Juan Escallón | jdescallong@udistrital.edu.co |
 
 **Final delivery (tag `v1.0-final`):** see [final/](final/README.md). The final paper is
-[final/paper/paper.pdf](final/paper/paper.pdf) (IEEE format, LaTeX source in the same folder).
+[final/paper/paper.pdf](final/paper/paper.pdf) (IEEE format, LaTeX source in the same folder), with the
+[presentation](final/Final_Presentation.pdf) and the [poster](final/Final_Poster.pdf).
 
 ## Hazard
 
@@ -73,7 +74,7 @@ Compose.
 ## Repository structure
 
 ```
-final/            final delivery: paper (PDF and LaTeX source), figures, script that recomputes its numbers
+final/            final delivery: paper (PDF and LaTeX source), presentation, poster, script for the paper's numbers
 airflow/dags/     bronze_ingestion, silver_processing, gold_current, gold_processing
 src/              pipeline code: sources, Bronze storage, Silver normalizers, Gold PySpark summaries
 dashboard/        the two Plotly Dash apps, see dashboard/README.md
@@ -249,7 +250,7 @@ Managed with Poetry (`pyproject.toml`, `poetry.lock`). The Airflow image install
 | 2 | Bronze and Silver pipeline on Airflow | [workshop_2/Workshop2_Report.pdf](workshop_2/Workshop2_Report.pdf) | |
 | 3 | Gold layer with PySpark | [workshop_3/Workshop3_Report.pdf](workshop_3/Workshop3_Report.pdf) | |
 | 4 | dashboards and end-to-end run | [workshop_4/Workshop4_Report.pdf](workshop_4/Workshop4_Report.pdf) | `v1.0-workshop4` |
-| Final | paper, 46 stations, `gold_current` on Assets, reproducible README | [final/paper/paper.pdf](final/paper/paper.pdf) | `v1.0-final` |
+| Final | paper, presentation, poster, 46 stations, `gold_current` on Assets | [final/paper/paper.pdf](final/paper/paper.pdf) | `v1.0-final` |
 
 Workshop 1 material: [profiling notebook](notebooks/01_source_profiling.ipynb),
 [data-quality table](workshop_1/data_quality_issues.csv), [canonical mapping](workshop_1/mapping.md),
