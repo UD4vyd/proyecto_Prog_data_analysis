@@ -4,6 +4,7 @@ Team 5, Extreme Weather Monitoring (Texas). Tag `v1.0-final`.
 
 | Item | Where |
 |---|---|
+| Final report (22 pages) | [Final_Report.pdf](Final_Report.pdf) |
 | Final paper (IEEE format) | [paper/paper.pdf](paper/paper.pdf) |
 | Presentation (13 slides) | [Final_Presentation.pdf](Final_Presentation.pdf) |
 | Poster (A1) | [Final_Poster.pdf](Final_Poster.pdf) |
